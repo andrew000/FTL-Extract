@@ -11,6 +11,9 @@
   `ignore` no longer opt a message out of `ftl check --check untranslated`, so such messages are reported as
   untranslated (a warning by default). Write `# ftl-extract: ignore untranslated` instead. `ftl extract` is not
   affected: these spellings never covered `stale` or `kwargs`.
+- The `comment-junks` key under `[tool.ftl-extract.extract]` is no longer read, as announced in `0.12.1`. It had no
+  effect since then; the `comment-junks has no effect and will be removed in 0.13` warning is gone with it, and a
+  leftover key is ignored like any other unknown key.
 
 ### Behavior changes
 

@@ -22,6 +22,8 @@
 
 ### Added
 
+- `ftl check --no-cache` scans the code without reading or writing the extraction cache, for a read-only checkout
+  or a clean run. Without it, the code-aware checks keep using the cache as `ftl extract` does.
 - `ftl stats` shows how far each locale is translated: its messages, placeholders, messages missing against the
   reference locale and the share translated. `--output-format json` prints the numbers for scripts, and
   `--fail-under <PERCENT>` exits `1` when a locale is translated below it. It reads

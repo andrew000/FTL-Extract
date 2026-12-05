@@ -66,7 +66,7 @@ ftl config sample --command check
 | `leak-memory`              | bool            | `false`                | `--leak-memory`                  |
 
 The [extraction cache](commands/extract.md#the-extraction-cache) is always on and has no key to turn it off: pass
-`--no-cache` to `ftl extract` for a run without it.
+`--no-cache` to `ftl extract` or `ftl check` for a run without it.
 
 Default lists:
 

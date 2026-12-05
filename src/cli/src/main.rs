@@ -329,6 +329,7 @@ fn main() -> ExitCode {
             output_format,
             report_path,
             report_format,
+            no_cache,
         }) => {
             let config_source = project_config.as_ref();
             let pyproject = config_source
@@ -446,9 +447,9 @@ fn main() -> ExitCode {
                 default_ftl_file: extract_pyproject
                     .default_ftl_file
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_FTL_FILENAME)),
-                cache: true,
+                cache: !no_cache,
                 cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
-                clear_cache: extract_pyproject.clear_cache.unwrap_or(false),
+                clear_cache: !no_cache && extract_pyproject.clear_cache.unwrap_or(false),
                 severity_overrides,
             };
 

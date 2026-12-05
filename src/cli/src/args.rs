@@ -173,6 +173,10 @@ pub(crate) enum Commands {
         /// Format for report file
         #[arg(long, value_enum)]
         report_format: Option<CheckReportFormat>,
+
+        /// Do not read or write the extraction cache, e.g. on a read-only checkout
+        #[arg(long, default_value_t = false)]
+        no_cache: bool,
     },
     /// Show how far each locale is translated
     Stats {

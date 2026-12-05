@@ -139,8 +139,8 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 
 ## The extraction cache
 
-The cache is always on, for `ftl extract` and for the code-aware `ftl check` checks; only `ftl extract --no-cache`
-turns it off for a run. It reuses the keys found in a Python file while its metadata and the extractor options are
+The cache is always on, for `ftl extract` and for the code-aware `ftl check` checks; only `--no-cache` on either
+command turns it off for a run. It reuses the keys found in a Python file while its metadata and the extractor options are
 unchanged. It is stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` next to `pyproject.toml`, or under
 the current directory when there is none. That directory gets a `.gitignore` of its own, so the cache is never
 committed. Files that fail to parse are never cached.

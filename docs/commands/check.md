@@ -5,7 +5,9 @@ ftl check [OPTIONS] [LOCALES_PATH]
 ```
 
 Validates the locales under `LOCALES_PATH` and, with `--code-path`, compares them with the Python code. It never
-changes any file, so it is safe to run in CI and pre-commit hooks.
+changes a `.ftl` or Python file, so it is safe to run in CI and pre-commit hooks. The checks that read the code use
+the [extraction cache](extract.md#the-extraction-cache); `--no-cache` turns it off, for example on a read-only
+checkout.
 
 ```shell
 ftl check app/locales --code-path app -l uk --suggest-from en
@@ -242,6 +244,9 @@ the variables the reference locale has and this one lacks, and `unused_kwargs` t
 
 `--report-format <FORMAT>`
 :   `json` (default) or `terminal`.
+
+`--no-cache`
+:   Neither read nor write the [extraction cache](extract.md#the-extraction-cache) when scanning the code.
 
 ## Example configurations
 

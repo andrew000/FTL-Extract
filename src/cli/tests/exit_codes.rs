@@ -531,3 +531,32 @@ fn stats_errors_exit_2() {
     let output = ftl(temp.path()).arg("stats").output().unwrap();
     assert_exit(&output, 2, "Missing locales path");
 }
+
+#[test]
+fn check_no_cache_writes_no_cache_directory() {
+    let temp = TempDir::new().unwrap();
+    write(&temp.path().join("code/app.py"), r#"i18n.get("hello")"#);
+    write(
+        &temp.path().join("locales/en/_default.ftl"),
+        "hello = Hello\n",
+    );
+    write(
+        &temp.path().join("pyproject.toml"),
+        "[tool.ftl-extract.check]\nlocales-path = \"locales\"\ncode-path = \"code\"\n",
+    );
+
+    let output = ftl(temp.path())
+        .args(["check", "--check", "stale", "--no-cache"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 0, "Done in");
+    assert!(!temp.path().join(".ftl-extract-cache").exists());
+
+    // Without the flag the code-aware checks use the cache.
+    let output = ftl(temp.path())
+        .args(["check", "--check", "stale"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 0, "Done in");
+    assert!(temp.path().join(".ftl-extract-cache").is_dir());
+}

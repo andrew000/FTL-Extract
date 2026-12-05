@@ -53,8 +53,8 @@ ftl config sample --command check
 | `comment-keys-mode`        | `"comment"`, `"warn"` | `"comment"`      | `--comment-keys-mode`            |
 | `line-endings`             | `"default"`, `"lf"`, `"cr"`, `"crlf"` | `"default"` | `--line-endings`         |
 | `dry-run`                  | bool            | `false`                | `--dry-run`                      |
-| `cache`                    | bool            | `false`                | `--cache`                        |
-| `cache-path`               | path            | `.ftl-extract-cache/`  | `--cache-path`                   |
+| `cache`                    | bool            | `true`                 | `--cache`, `--no-cache`          |
+| `cache-path`               | path            | `.ftl-extract-cache/` next to `pyproject.toml` | `--cache-path` |
 | `clear-cache`              | bool            | `false`                | `--clear-cache`                  |
 | `allow-parse-errors`       | bool            | `false`                | `--allow-parse-errors`           |
 | `leak-memory`              | bool            | `false`                | `--leak-memory`                  |
@@ -127,7 +127,6 @@ exclude-dirs-append = ["./tests/*"]
 ignore-kwargs = ["when"]
 comment-keys-mode = "comment"
 line-endings = "lf"
-cache = true
 
 [tool.ftl-extract.stub]
 locales-path = "app/bot/locales/en"

@@ -14,8 +14,8 @@ use crate::options::{
 use check::{has_failing_diagnostics, render_check_json, render_check_terminal};
 use clap::Parser;
 use extractor::ftl::consts::{
-    CommentsKeyModes, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME, DEFAULT_I18N_KEYS,
-    DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
+    CommentsKeyModes, DEFAULT_CACHE_DIR, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME,
+    DEFAULT_I18N_KEYS, DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
 };
 use extractor::ftl::ftl_extractor::{ExtractConfig, extract};
 use extractor::ftl::utils::FastHashSet;
@@ -85,6 +85,7 @@ fn main() -> ExitCode {
             line_endings,
             dry_run,
             cache,
+            no_cache,
             cache_path,
             clear_cache,
             allow_parse_errors,
@@ -201,12 +202,15 @@ fn main() -> ExitCode {
                 comment_keys_mode,
                 line_endings,
                 dry_run: dry_run || pyproject.dry_run.unwrap_or(false),
-                cache: cache
-                    || pyproject.cache.unwrap_or(false)
-                    || cache_path.is_some()
-                    || clear_cache
-                    || pyproject.clear_cache.unwrap_or(false),
-                cache_path,
+                // On unless `--no-cache`, or `cache = false` in pyproject.toml without a flag
+                // that asks for the cache.
+                cache: !no_cache
+                    && (cache
+                        || cache_path.is_some()
+                        || clear_cache
+                        || pyproject.cache.unwrap_or(true)
+                        || pyproject.clear_cache.unwrap_or(false)),
+                cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
                 clear_cache: clear_cache || pyproject.clear_cache.unwrap_or(false),
                 allow_parse_errors: allow_parse_errors
                     || pyproject.allow_parse_errors.unwrap_or(false),
@@ -412,10 +416,10 @@ fn main() -> ExitCode {
                 default_ftl_file: extract_pyproject
                     .default_ftl_file
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_FTL_FILENAME)),
-                cache: extract_pyproject.cache.unwrap_or(false)
+                cache: extract_pyproject.cache.unwrap_or(true)
                     || cache_path.is_some()
                     || extract_pyproject.clear_cache.unwrap_or(false),
-                cache_path,
+                cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
                 clear_cache: extract_pyproject.clear_cache.unwrap_or(false),
                 severity_overrides,
             };

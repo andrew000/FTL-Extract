@@ -87,16 +87,21 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
-        /// Cache Python extraction results between runs
-        #[arg(long, default_value_t = false)]
+        /// Cache extraction results between runs (the default; overrides `cache = false` in
+        /// pyproject.toml)
+        #[arg(long, default_value_t = false, conflicts_with = "no_cache")]
         cache: bool,
 
+        /// Do not read or write the extraction cache
+        #[arg(long, default_value_t = false)]
+        no_cache: bool,
+
         /// Directory or file path for the extraction cache
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_cache")]
         cache_path: Option<PathBuf>,
 
         /// Clear the extraction cache before running
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "no_cache")]
         clear_cache: bool,
 
         /// Skip Python files that cannot be read or parsed instead of aborting

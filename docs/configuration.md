@@ -53,11 +53,13 @@ ftl config sample --command check
 | `comment-keys-mode`        | `"comment"`, `"warn"` | `"comment"`      | `--comment-keys-mode`            |
 | `line-endings`             | `"default"`, `"lf"`, `"cr"`, `"crlf"` | `"default"` | `--line-endings`         |
 | `dry-run`                  | bool            | `false`                | `--dry-run`                      |
-| `cache`                    | bool            | `true`                 | `--no-cache`                     |
 | `cache-path`               | path            | `.ftl-extract-cache/` next to `pyproject.toml` | `--cache-path` |
 | `clear-cache`              | bool            | `false`                | `--clear-cache`                  |
 | `allow-parse-errors`       | bool            | `false`                | `--allow-parse-errors`           |
 | `leak-memory`              | bool            | `false`                | `--leak-memory`                  |
+
+The [extraction cache](commands/extract.md#the-extraction-cache) is always on and has no key to turn it off: pass
+`--no-cache` to `ftl extract` for a run without it.
 
 Default lists:
 

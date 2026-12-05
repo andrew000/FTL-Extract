@@ -106,30 +106,16 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
     ```
 
 `--no-cache`
-:   Neither read nor write the extraction cache, which is on by default. Cannot be combined with `--cache-path` or
-    `--clear-cache`. `cache = false` in `pyproject.toml` turns the cache off too, unless a cache path or
-    clearing the cache is also asked for, on the command line or in `pyproject.toml`.
+:   Neither read nor write the [extraction cache](#the-extraction-cache), which is always on otherwise. This flag is
+    the only way to turn it off; `pyproject.toml` has no key for it. Cannot be combined with `--cache-path` or
+    `--clear-cache`.
 
 `--cache-path <PATH>`
-:   A directory or file for the cache. Enables the cache, also over `cache = false` in `pyproject.toml`; so does a
-    `cache-path` key. In `pyproject.toml` a relative path is resolved from the file's directory, which keeps the
-    cache in one place wherever `ftl` runs.
+:   A directory or file for the cache. In `pyproject.toml` a relative path is resolved from the file's directory,
+    which keeps the cache in one place wherever `ftl` runs.
 
 `--clear-cache`
-:   Delete the cache before running. Enables the cache, also over `cache = false` in `pyproject.toml`; so does
-    `clear-cache = true`.
-
-### The extraction cache
-
-The cache reuses the keys found in a Python file while its metadata and the extractor options are unchanged. It is
-stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` next to `pyproject.toml`, or under the current
-directory when there is none. That directory gets a `.gitignore` of its own, so the cache is never committed. Files
-that fail to parse are never cached.
-
-A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes and
-modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode` and
-`line-endings`) changed since. A locale that a run changed, or would change in a dry run, is read again on the next
-run.
+:   Delete the cache before running.
 
 `--allow-parse-errors`
 :   Skip Python files that cannot be read or parsed instead of aborting. Conflicting key usage still aborts.
@@ -137,6 +123,19 @@ run.
 `--leak-memory`
 :   Do not free the parsed entries before exiting. On large projects freeing them takes about an eighth of the run;
     the operating system reclaims the memory when `ftl` ends anyway. The written files are the same either way.
+
+## The extraction cache
+
+The cache is always on, for `ftl extract` and for the code-aware `ftl check` checks; only `ftl extract --no-cache`
+turns it off for a run. It reuses the keys found in a Python file while its metadata and the extractor options are
+unchanged. It is stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` next to `pyproject.toml`, or under
+the current directory when there is none. That directory gets a `.gitignore` of its own, so the cache is never
+committed. Files that fail to parse are never cached.
+
+A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes and
+modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode` and
+`line-endings`) changed since. A locale that a run changed, or would change in a dry run, is read again on the next
+run.
 
 ## Example
 

@@ -44,7 +44,6 @@ pub struct ExtractPyprojectConfig {
     pub comment_keys_mode: Option<String>,
     pub line_endings: Option<String>,
     pub dry_run: Option<bool>,
-    pub cache: Option<bool>,
     pub cache_path: Option<PathBuf>,
     pub clear_cache: Option<bool>,
     pub allow_parse_errors: Option<bool>,
@@ -145,8 +144,6 @@ exclude-dirs-append = ["./tests/*"]
 ignore-kwargs = ["when"]
 comment-keys-mode = "comment"
 line-endings = "lf"
-# The extraction cache is on by default; turn it off with:
-# cache = false
 # Skip freeing parsed entries before exit: faster on large projects.
 leak-memory = false
 "#;

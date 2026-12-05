@@ -195,13 +195,8 @@ fn main() -> ExitCode {
                 comment_keys_mode,
                 line_endings,
                 dry_run: dry_run || pyproject.dry_run.unwrap_or(false),
-                // On unless `--no-cache`, or `cache = false` in pyproject.toml without a flag
-                // that needs the cache (`--cache-path`, `--clear-cache`).
-                cache: !no_cache
-                    && (cache_path.is_some()
-                        || clear_cache
-                        || pyproject.cache.unwrap_or(true)
-                        || pyproject.clear_cache.unwrap_or(false)),
+                // Always on; only `--no-cache` turns it off.
+                cache: !no_cache,
                 cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
                 clear_cache: clear_cache || pyproject.clear_cache.unwrap_or(false),
                 allow_parse_errors: allow_parse_errors
@@ -408,9 +403,7 @@ fn main() -> ExitCode {
                 default_ftl_file: extract_pyproject
                     .default_ftl_file
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_FTL_FILENAME)),
-                cache: extract_pyproject.cache.unwrap_or(true)
-                    || cache_path.is_some()
-                    || extract_pyproject.clear_cache.unwrap_or(false),
+                cache: true,
                 cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
                 clear_cache: extract_pyproject.clear_cache.unwrap_or(false),
                 severity_overrides,

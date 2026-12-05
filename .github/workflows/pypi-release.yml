@@ -86,7 +86,7 @@ jobs:
             libc: musllinux
           - os: windows-latest
             arch: AMD64
-          - os: macos-14
+          - os: macos-15
             arch: arm64
           # Last Intel macOS image on GitHub Actions; supported until August 2027.
           - os: macos-15-intel

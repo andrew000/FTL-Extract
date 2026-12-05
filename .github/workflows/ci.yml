@@ -33,7 +33,7 @@ jobs:
           - os: windows-latest
             arch: AMD64
           # Ahh... Why macOS is so expensive for CI builds...
-          # - os: macos-14
+          # - os: macos-15
           #   arch: arm64
     steps:
       - uses: actions/checkout@v7

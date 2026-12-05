@@ -1091,6 +1091,47 @@ fn check_reports_python_parse_errors_as_extraction_diagnostics() {
 }
 
 #[test]
+fn extract_and_check_refuse_a_path_out_of_the_locale() {
+    let temp = TempDir::new().unwrap();
+    write(
+        &temp.path().join("code/app.py"),
+        "i18n.get(\"hello\")\ni18n.get(\"escape\", _path=\"../../escape.ftl\")\n",
+    );
+    write(
+        &temp.path().join("locales/en/_default.ftl"),
+        "hello = Hello\n",
+    );
+
+    let output = ftl_in(&temp)
+        .arg("extract")
+        .arg(temp.path().join("code"))
+        .arg(temp.path().join("locales"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[invalid-path]"), "{stderr}");
+    assert!(stderr.contains("app.py:2:1"), "{stderr}");
+    assert!(!temp.path().join("escape.ftl").exists());
+
+    let output = ftl_in(&temp)
+        .arg("check")
+        .arg(temp.path().join("locales"))
+        .arg("--code-path")
+        .arg(temp.path().join("code"))
+        .arg("--check")
+        .arg("stale")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("error[extraction]"), "{stdout}");
+    assert!(stdout.contains("_path=\"../../escape.ftl\""), "{stdout}");
+}
+
+#[test]
 fn extract_conflicting_paths_exit_with_both_call_sites() {
     let temp = TempDir::new().unwrap();
     write(

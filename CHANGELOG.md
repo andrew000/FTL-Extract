@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Security
+
+- `ftl extract` could write outside the locale directory: a `_path=` with `..` or an absolute path, or a symlinked
+  directory inside the locale directory, made it create or overwrite files elsewhere, whatever their extension
+  (CWE-22 path traversal: CWE-23 and CWE-36; CWE-59 link following). A key that is not a Fluent identifier, such
+  as one with a line break, was written into the file as it is (CWE-116). Anyone who could change the Python code,
+  for example in a pull request that CI runs `ftl extract` on, could use this. Now:
+  - `_path=` must name a `.ftl` file or a directory inside the locale directory: no `..`, no absolute path, no drive
+    or `:`, no control characters, no name ending in `.` or a space. Otherwise the call is an `invalid-path` error.
+  - A key must be a Fluent identifier (`[a-zA-Z][a-zA-Z0-9_-]*`). Otherwise the call is an `invalid-key` error.
+  - Both errors abort `ftl extract` before it writes anything, like a key conflict, and `ftl check` reports them as
+    `extraction` errors. `--allow-parse-errors` does not skip them.
+  - Before writing, `ftl extract` checks every target again and refuses a path out of the locale directory or through
+    a symlink or junction inside it, `--dry-run` included. The locale directory itself may still be a link.
+  - The extraction cache format changes, so caches written by earlier versions are read again from the sources.
+
+  Paths from the configuration (`locales-path`, `default-ftl-file`, report and stub paths) are still trusted: review
+  changes to `pyproject.toml` like code.
+
 ### Breaking changes
 
 - `ftl extract --cache` is gone: the cache is always on. The flag now fails with clap's `unexpected argument`

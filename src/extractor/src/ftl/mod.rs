@@ -4,6 +4,7 @@ pub mod consts;
 pub mod diagnostics;
 pub mod ftl_extractor;
 mod ftl_importer;
+mod ftl_path;
 pub mod matcher;
 mod process;
 pub mod utils;

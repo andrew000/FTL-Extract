@@ -5,6 +5,7 @@ use crate::ftl::consts;
 use crate::ftl::diagnostics::{
     CodeLocation, ExtractionDiagnostic, ExtractionDiagnosticKind, KeyPattern,
 };
+use crate::ftl::ftl_path;
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use common::{IgnoreMarker, LineIndex};
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
@@ -419,9 +420,12 @@ impl<'a> I18nMatcher<'a> {
         match key_argument(expr) {
             Some(KeyArgument::Literal(key)) => self.add_fluent_key(expr, key),
             Some(KeyArgument::Pattern(pattern)) => {
+                let Some(ftl_path) = self.call_ftl_path(expr, &pattern) else {
+                    return;
+                };
                 let key_pattern = KeyPattern {
                     pattern,
-                    ftl_path: self.call_ftl_path(expr).as_ref().clone(),
+                    ftl_path: ftl_path.as_ref().clone(),
                     code_location: self.code_location(expr),
                 };
                 self.patterns.push(key_pattern);
@@ -432,7 +436,13 @@ impl<'a> I18nMatcher<'a> {
 
     /// The `.ftl` file a call puts its key in: `_path=` when it is a non-empty string, with the
     /// default file name added to a path without an extension; otherwise the default file.
-    fn call_ftl_path(&self, expr: &ruff_python_ast::ExprCall) -> Arc<PathBuf> {
+    /// `None`, with an `invalid-path` diagnostic, when `_path=` does not name a `.ftl` file inside
+    /// the locale directory.
+    fn call_ftl_path(
+        &mut self,
+        expr: &ruff_python_ast::ExprCall,
+        key: &str,
+    ) -> Option<Arc<PathBuf>> {
         let path_literal = expr.arguments.keywords.iter().rev().find_map(|kw| {
             kw.arg
                 .as_ref()
@@ -441,16 +451,30 @@ impl<'a> I18nMatcher<'a> {
                 .map(|literal| literal.value.to_str())
                 .filter(|raw_path| !raw_path.is_empty())
         });
-        match path_literal {
-            Some(raw_path) => {
-                let mut path = PathBuf::from(raw_path);
-                if path.extension().is_none() {
-                    path.push(self.default_ftl_file.as_ref());
-                }
-                Arc::new(path)
-            }
-            None => self.default_ftl_file.clone(),
+        let Some(raw_path) = path_literal else {
+            return Some(self.default_ftl_file.clone());
+        };
+
+        let mut path = PathBuf::from(raw_path);
+        if path.extension().is_none() {
+            path.push(self.default_ftl_file.as_ref());
         }
+        let error = ftl_path::raw_ftl_path_error(raw_path).or_else(|| {
+            (!ftl_path::is_ftl_file(&path)).then_some("is not a `.ftl` file or a directory")
+        });
+        if let Some(error) = error {
+            self.diagnostics.push(ExtractionDiagnostic {
+                kind: ExtractionDiagnosticKind::InvalidPath,
+                key: Some(key.to_string()),
+                message: format!(
+                    "Fluent key {key:?} has _path={raw_path:?}, which {error}; it must name a .ftl \
+                     file inside the locale directory"
+                ),
+                locations: vec![self.code_location(expr)],
+            });
+            return None;
+        }
+        Some(Arc::new(path))
     }
     #[inline]
     fn process_i18n_key_call_attrs(
@@ -479,8 +503,12 @@ impl<'a> I18nMatcher<'a> {
         self.add_fluent_key(expr, key);
     }
     #[inline]
-    fn create_fluent_key(&self, expr: &ruff_python_ast::ExprCall, key: String) -> FluentKey {
-        let path = self.call_ftl_path(expr);
+    fn create_fluent_key(
+        &self,
+        expr: &ruff_python_ast::ExprCall,
+        key: String,
+        path: Arc<PathBuf>,
+    ) -> FluentKey {
         let mut kwargs: Vec<String> = Vec::new();
         let mut kwargs_unknown = None;
 
@@ -523,7 +551,22 @@ impl<'a> I18nMatcher<'a> {
 
     #[inline]
     fn add_fluent_key(&mut self, expr: &ruff_python_ast::ExprCall, key: String) {
-        let new_fluent_key = self.create_fluent_key(expr, key);
+        if !ftl_path::is_fluent_identifier(&key) {
+            self.diagnostics.push(ExtractionDiagnostic {
+                kind: ExtractionDiagnosticKind::InvalidKey,
+                key: Some(key.clone()),
+                message: format!(
+                    "Fluent key {key:?} is not a valid identifier: it must start with a Latin \
+                     letter and hold only Latin letters, digits, `-` and `_`"
+                ),
+                locations: vec![self.code_location(expr)],
+            });
+            return;
+        }
+        let Some(path) = self.call_ftl_path(expr, &key) else {
+            return;
+        };
+        let new_fluent_key = self.create_fluent_key(expr, key, path);
 
         // One lookup: most keys are new, and for those the name is copied either way.
         match self.fluent_keys.entry(new_fluent_key.key.clone()) {
@@ -806,6 +849,55 @@ mod tests {
         // So does an empty `_path`.
         let (keys, _) = run("i18n.get(\"hello\", _path=\"\")\n");
         assert_eq!(*keys["hello"].path, PathBuf::from("_default.ftl"));
+    }
+
+    #[test]
+    fn test_a_path_out_of_the_locale_is_refused_in_every_call_form() {
+        for source in [
+            "i18n.get(\"hello\", _path=\"../outside.ftl\")\n",
+            "i18n(\"hello\", _path=\"/etc/hello.ftl\")\n",
+            "i18n(\"hello\", _path=\"C:/hello.ftl\")\n",
+            "i18n.hello(_path=\"pages/../../hello.ftl\")\n",
+            "i18n.get(f\"hello-{x}\", _path=\"..\\\\hello.ftl\")\n",
+            "i18n.get(\"hello\", _path=\"conftest.py\")\n",
+        ] {
+            let (keys, diagnostics) = run(source);
+            assert!(keys.is_empty(), "{source}: {keys:?}");
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic.kind, ExtractionDiagnosticKind::InvalidPath);
+            assert_eq!(diagnostic.locations.len(), 1);
+            assert!(
+                diagnostic.message.contains("_path="),
+                "{}",
+                diagnostic.message
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_key_that_is_not_a_fluent_identifier_is_refused() {
+        for (source, key) in [
+            ("i18n.get(\"two words\")\n", "two words"),
+            ("i18n(\"a\\nb = injected\")\n", "a\nb = injected"),
+            ("i18n(\"\")\n", ""),
+            ("i18n.привіт()\n", "привіт"),
+        ] {
+            let (keys, diagnostics) = run(source);
+            assert!(keys.is_empty(), "{source}: {keys:?}");
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].kind, ExtractionDiagnosticKind::InvalidKey);
+            assert_eq!(diagnostics[0].key.as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn test_paths_inside_the_locale_are_kept() {
+        let (keys, diagnostics) =
+            run("i18n.get(\"a\", _path=\"pages/main.ftl\")\ni18n.get(\"b\", _path=\"pages\")\n");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(*keys["a"].path, PathBuf::from("pages/main.ftl"));
+        assert_eq!(*keys["b"].path, PathBuf::from("pages").join("_default.ftl"));
     }
 
     /// The patterns of the f-string keys in `source`, with their files.

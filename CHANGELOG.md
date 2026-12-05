@@ -12,6 +12,10 @@
   rate a finding.
 - The test suite passes when run as root on Linux, as the OSS Scanner image does: the atomic-write test that relies on
   a read-only directory refusing writes is skipped when the current user is not bound by permissions.
+- The minimum supported Rust version is 1.100, which the updated `ruff_python_ast` / `ruff_python_parser` 0.0.23 and
+  `smallvec` 2.0.0-rc.1 require. All other crates are updated within their ranges, `bincode-next` to 3.2 and `toml`
+  to 1.2.
+- `setuptools` 84.2.1, `setuptools-rust` 1.14 and `mkdocs-material` 9.8; CI uses `setup-uv` v10.4.2.
 
 ## 0.12.3 — 2026-10-18
 

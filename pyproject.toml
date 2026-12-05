@@ -28,14 +28,14 @@ Repository = "https://github.com/andrew000/FTL-Extract"
 dev = [
     "cibuildwheel>=4.3,<4.4",
     "pre-commit>=4.7,<4.8",
-    "setuptools==84.0.0",
-    "setuptools-rust>=1.13,<1.14",
+    "setuptools==84.2.1",
+    "setuptools-rust>=1.14,<1.15",
     "wheel>=0.48,<0.49",
 ]
 docs = [
     # MkDocs 2.0 drops the plugin and theme system Material for MkDocs is built on.
     "mkdocs>=1.6.1,<2",
-    "mkdocs-material>=9.7.7,<9.8",
+    "mkdocs-material>=9.8.2,<9.9",
 ]
 
 [tool.uv]

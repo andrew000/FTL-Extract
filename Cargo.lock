@@ -230,6 +230,7 @@ dependencies = [
  "extractor",
  "fluent-syntax",
  "log",
+ "rayon",
  "serde_json",
  "tempfile",
 ]
@@ -312,6 +313,7 @@ dependencies = [
  "extractor",
  "log",
  "mimalloc",
+ "rayon",
  "serde",
  "serde_json",
  "stub",

@@ -82,7 +82,7 @@ fn run_check_with_extractor<F>(
     mut extract_code: F,
 ) -> Result<CheckResult>
 where
-    F: FnMut(CheckCodeConfig) -> Result<ExtractedCode>,
+    F: FnMut(CheckCodeConfig) -> Result<ExtractedCode> + Send,
 {
     let mut result = CheckResult {
         checked_kinds: Vec::new(),
@@ -92,12 +92,40 @@ where
     let mut locale_cache = None;
     let mut extraction_diagnostics_added = false;
 
+    // The code and the locales are independent, so when a check needs both they are loaded at
+    // the same time up front. An error is kept until a check first needs what failed, so the
+    // errors and the stop after syntax errors are the same as when each was loaded on demand.
+    let mut code_error = None;
+    let mut locale_error = None;
+    let needs_code = expanded_checks.checks.iter().any(|check| {
+        matches!(
+            check,
+            ResolvedCheckKind::Kwargs | ResolvedCheckKind::Missing | ResolvedCheckKind::Stale
+        )
+    });
+    if needs_code {
+        let (code, locales) = rayon::join(
+            || {
+                ensure_extracted_code(&mut extracted_code, &mut None, &config, &mut extract_code)
+                    .map(|_| ())
+            },
+            || ensure_locale_cache(&mut locale_cache, &mut None, &config, &[]).map(|_| ()),
+        );
+        code_error = code.err();
+        locale_error = locales.err();
+    }
+
     for check in expanded_checks.checks {
         match check {
             ResolvedCheckKind::Kwargs => {
-                let extracted =
-                    ensure_extracted_code(&mut extracted_code, &config, &mut extract_code)?;
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &[])?;
+                let extracted = ensure_extracted_code(
+                    &mut extracted_code,
+                    &mut code_error,
+                    &config,
+                    &mut extract_code,
+                )?;
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_kwargs_with_cache(cache, extracted)?),
@@ -109,9 +137,14 @@ where
                 );
             }
             ResolvedCheckKind::Missing => {
-                let extracted =
-                    ensure_extracted_code(&mut extracted_code, &config, &mut extract_code)?;
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &[])?;
+                let extracted = ensure_extracted_code(
+                    &mut extracted_code,
+                    &mut code_error,
+                    &config,
+                    &mut extract_code,
+                )?;
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_missing_with_cache(cache, extracted)?),
@@ -123,16 +156,22 @@ where
                 );
             }
             ResolvedCheckKind::References => {
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &[])?;
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_references_with_cache(cache)?),
                 );
             }
             ResolvedCheckKind::Stale => {
-                let extracted =
-                    ensure_extracted_code(&mut extracted_code, &config, &mut extract_code)?;
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &[])?;
+                let extracted = ensure_extracted_code(
+                    &mut extracted_code,
+                    &mut code_error,
+                    &config,
+                    &mut extract_code,
+                )?;
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_stale_with_cache(cache, extracted)?),
@@ -144,7 +183,8 @@ where
                 );
             }
             ResolvedCheckKind::Syntax => {
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &[])?;
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_syntax_with_cache(cache)?),
@@ -154,7 +194,12 @@ where
                 }
             }
             ResolvedCheckKind::Untranslated => {
-                let cache = ensure_locale_cache(&mut locale_cache, &config, &config.suggest_from)?;
+                let cache = ensure_locale_cache(
+                    &mut locale_cache,
+                    &mut locale_error,
+                    &config,
+                    &config.suggest_from,
+                )?;
                 extend_check_result(
                     &mut result,
                     CheckResult::from(check_untranslated_with_cache(cache, &config.suggest_from)?),
@@ -170,11 +215,16 @@ where
     Ok(result)
 }
 
+/// The locales, loaded on first use; `pending` is the error of a load started ahead.
 fn ensure_locale_cache<'a>(
     locale_cache: &'a mut Option<CheckLocaleCache>,
+    pending: &mut Option<anyhow::Error>,
     config: &CheckRunConfig,
     extra_locales: &[String],
 ) -> Result<&'a CheckLocaleCache> {
+    if let Some(err) = pending.take() {
+        return Err(err);
+    }
     match locale_cache {
         Some(cache) => {
             if !extra_locales.is_empty() {
@@ -190,14 +240,19 @@ fn ensure_locale_cache<'a>(
     }
 }
 
+/// The code, extracted on first use; `pending` is the error of an extraction started ahead.
 fn ensure_extracted_code<'a, F>(
     extracted_code: &'a mut Option<ExtractedCode>,
+    pending: &mut Option<anyhow::Error>,
     config: &CheckRunConfig,
     extract_code: &mut F,
 ) -> Result<&'a ExtractedCode>
 where
     F: FnMut(CheckCodeConfig) -> Result<ExtractedCode>,
 {
+    if let Some(err) = pending.take() {
+        return Err(err);
+    }
     if let Some(extracted) = extracted_code {
         return Ok(extracted);
     }
@@ -481,5 +536,64 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn test_config(locales_path: PathBuf, code_path: PathBuf) -> CheckRunConfig {
+        CheckRunConfig {
+            locales_path,
+            code_path: Some(code_path),
+            locales: vec!["uk".to_string()],
+            suggest_from: Vec::new(),
+            i18n_keys: FastHashSet::default(),
+            i18n_keys_prefix: FastHashSet::default(),
+            exclude_dirs: FastHashSet::default(),
+            ignore_attributes: FastHashSet::default(),
+            ignore_kwargs: FastHashSet::default(),
+            default_ftl_file: PathBuf::from(DEFAULT_FTL_FILENAME),
+            cache: false,
+            cache_path: None,
+            clear_cache: false,
+            severity_overrides: SeverityOverrides::default(),
+        }
+    }
+
+    #[test]
+    fn a_code_error_after_syntax_errors_is_not_reported() {
+        // The code is extracted while the locales load, but the run stops at the syntax errors,
+        // so the extraction's error never reaches the result, as when it ran on demand.
+        let temp = TempDir::new().unwrap();
+        let locales_path = temp.path().join("locales");
+        std::fs::create_dir_all(locales_path.join("uk")).unwrap();
+        std::fs::write(locales_path.join("uk").join("_default.ftl"), "broken = {\n").unwrap();
+        let config = test_config(locales_path, temp.path().join("code"));
+
+        let result =
+            run_check_with_extractor(expand_check_kinds(vec![CheckKind::All]), config, |_| {
+                anyhow::bail!("extraction failed")
+            })
+            .unwrap();
+
+        assert!(has_fatal_syntax_diagnostics(&result));
+    }
+
+    #[test]
+    fn a_code_error_is_reported_where_a_check_first_needs_the_code() {
+        let temp = TempDir::new().unwrap();
+        let locales_path = temp.path().join("locales");
+        std::fs::create_dir_all(locales_path.join("uk")).unwrap();
+        std::fs::write(
+            locales_path.join("uk").join("_default.ftl"),
+            "hello = Hello\n",
+        )
+        .unwrap();
+        let config = test_config(locales_path, temp.path().join("code"));
+
+        let error =
+            run_check_with_extractor(expand_check_kinds(vec![CheckKind::All]), config, |_| {
+                anyhow::bail!("extraction failed")
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "extraction failed");
     }
 }

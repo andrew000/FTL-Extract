@@ -4,6 +4,7 @@ use common::{FastHashMap, IgnoreMarker};
 use common::{FtlWalk, ftl_files, line_column};
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Message, PatternElement, Resource};
 use fluent_syntax::parser::ParserError;
+use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,13 @@ pub struct CheckLocaleCache {
     locales_path: PathBuf,
     checked_locales: Vec<String>,
     loaded_locales: FastHashMap<String, Vec<CachedLocaleFile>>,
+}
+
+impl CachedLocaleFile {
+    /// The messages of the file, in file order.
+    pub(crate) fn messages(&self) -> &[MessageEntry] {
+        &self.messages
+    }
 }
 
 #[derive(Debug)]
@@ -63,14 +71,9 @@ impl CheckLocaleCache {
         }
         validate_locale_names(locales_path, &available_locales, &locales_to_load)?;
 
-        let mut loaded_locales = FastHashMap::default();
-        for locale in &locales_to_load {
-            let files = ftl_files_for_locale(locales_path, locale)?
-                .into_iter()
-                .map(|path| parse_cached_ftl_file(locales_path, locale, path))
-                .collect::<Result<Vec<_>>>()?;
-            loaded_locales.insert(locale.clone(), files);
-        }
+        let loaded_locales = load_locales(locales_path, &locales_to_load)?
+            .into_iter()
+            .collect::<FastHashMap<_, _>>();
 
         Ok(Self {
             locales_path: locales_path.to_path_buf(),
@@ -92,6 +95,20 @@ impl CheckLocaleCache {
             .get(locale)
             .into_iter()
             .flat_map(|files| files.iter())
+    }
+
+    /// The files of `locale`, for reading their messages without copying them; fails like
+    /// [`Self::messages`] when one of them has syntax errors.
+    pub(crate) fn message_files(&self, locale: &str) -> Result<Vec<&CachedLocaleFile>> {
+        let files = self.files(locale).collect::<Vec<_>>();
+        if let Some(file) = files.iter().find(|file| !file.syntax_errors.is_empty()) {
+            bail!(
+                "Failed to parse FTL file {}: {:?}",
+                file.path.display(),
+                file.syntax_errors
+            );
+        }
+        Ok(files)
     }
 
     pub(crate) fn messages(&self, locale: &str) -> Result<Vec<MessageEntry>> {
@@ -123,16 +140,34 @@ impl CheckLocaleCache {
         let available_locales = discover_locales(&self.locales_path)?;
         validate_locale_names(&self.locales_path, &available_locales, &locales_to_load)?;
 
-        for locale in locales_to_load {
-            let files = ftl_files_for_locale(&self.locales_path, &locale)?
-                .into_iter()
-                .map(|path| parse_cached_ftl_file(&self.locales_path, &locale, path))
-                .collect::<Result<Vec<_>>>()?;
-            self.loaded_locales.insert(locale, files);
-        }
+        self.loaded_locales
+            .extend(load_locales(&self.locales_path, &locales_to_load)?);
 
         Ok(())
     }
+}
+
+/// Reads and parses the `.ftl` files of `locales`, the locales and the files of each in
+/// parallel. An error is the first one in locale and file order, as when they were read one
+/// after the other.
+fn load_locales(
+    locales_path: &Path,
+    locales: &[String],
+) -> Result<Vec<(String, Vec<CachedLocaleFile>)>> {
+    locales
+        .par_iter()
+        .map(|locale| -> Result<(String, Vec<CachedLocaleFile>)> {
+            let files = ftl_files_for_locale(locales_path, locale)?
+                .into_par_iter()
+                .map(|path| parse_cached_ftl_file(locales_path, locale, path))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            Ok((locale.clone(), files))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn validate_locale_names(

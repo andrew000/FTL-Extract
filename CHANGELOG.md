@@ -40,6 +40,11 @@ in 10 locales go from 9.7 to 7.4 ms. Where the time went:
 - With `--cache`, the cache file is read while the code and the locales are listed, instead of before, and the keys
   of an unchanged Python file are rebuilt from it with their paths shared instead of copied for every key.
   The cache schema is now `v5`, so the first run after the upgrade starts from an empty cache.
+- `ftl check` is faster: a project with 100 modules and 2000 keys in 5 locales goes from 64 to 40 ms for all
+  checks, of which about 15 ms is starting the process. The `.ftl` files are read and parsed in parallel; the
+  Python code is scanned while they load; and the `missing`, `stale` and `kwargs` checks look up borrowed names
+  instead of copying every message, its name and its path, and work out variables only for the messages the code
+  calls.
 
 ### Internal
 

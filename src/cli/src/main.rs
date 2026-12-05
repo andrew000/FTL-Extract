@@ -19,7 +19,7 @@ use extractor::ftl::consts::{
 };
 use extractor::ftl::ftl_extractor::{ExtractConfig, extract};
 use extractor::ftl::utils::FastHashSet;
-use log::{error, info, warn};
+use log::{error, info};
 use mimalloc::MiMalloc;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -94,12 +94,6 @@ fn main() -> ExitCode {
             let pyproject = config_source
                 .and_then(|loaded| loaded.config.extract.clone())
                 .unwrap_or_default();
-            if pyproject.comment_junks.is_some() {
-                warn!(
-                    target: "cli",
-                    "comment-junks has no effect and will be removed in 0.13: syntax errors in .ftl files abort the run"
-                );
-            }
             let base_dir = config_source
                 .map(|loaded| loaded.base_dir.as_path())
                 .unwrap_or_else(|| Path::new("."));

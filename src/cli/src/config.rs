@@ -40,9 +40,6 @@ pub struct ExtractPyprojectConfig {
     pub ignore_attributes: Option<Vec<String>>,
     pub ignore_attributes_append: Option<Vec<String>>,
     pub ignore_kwargs: Option<Vec<String>>,
-    /// Deprecated since 0.12.1 and ignored: a locale file with syntax errors aborts the run.
-    /// Still parsed so existing configs keep working; removed in 0.13.
-    pub comment_junks: Option<bool>,
     pub default_ftl_file: Option<PathBuf>,
     pub comment_keys_mode: Option<String>,
     pub line_endings: Option<String>,

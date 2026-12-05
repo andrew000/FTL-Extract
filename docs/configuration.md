@@ -103,6 +103,8 @@ write.
 
 ## `[tool.ftl-extract.check]`
 
+[`ftl stats`](commands/stats.md) reads `locales-path`, `languages` and `reference-locale` from this section too.
+
 | Key             | Type                         | Default        | CLI                  |
 |-----------------|------------------------------|----------------|----------------------|
 | `locales-path`  | path                         | required       | 1st argument         |

@@ -1,6 +1,7 @@
 //! Exit codes and messages of the error paths of `ftl`: configuration errors exit `2`, a failed
 //! `extract` or `stub` run, an `extract --dry-run` that would change a file, a broken
-//! `pyproject.toml` and an unwritable report exit `1`, and a failed `check` run exits `2`.
+//! `pyproject.toml` and an unwritable report exit `1`, and a failed `check` or `stats` run
+//! exits `2`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -445,4 +446,88 @@ fn extract_takes_ignore_attributes_append() {
         2,
         "unexpected argument '--append-ignore-attributes'",
     );
+}
+
+#[test]
+fn stats_measures_locales_against_the_first_extract_language() {
+    let temp = TempDir::new().unwrap();
+    write(
+        &temp.path().join("locales/en/_default.ftl"),
+        "hello = Hello\nbye = Bye\nitems = Items\n",
+    );
+    write(
+        &temp.path().join("locales/uk/_default.ftl"),
+        "hello = Привіт\nitems = items\n",
+    );
+    write(
+        &temp.path().join("pyproject.toml"),
+        "[tool.ftl-extract.extract]\nlanguages = [\"en\", \"uk\"]\n\
+         [tool.ftl-extract.check]\nlocales-path = \"locales\"\n",
+    );
+
+    let output = ftl(temp.path()).arg("stats").output().unwrap();
+    assert_exit(&output, 0, "Done in");
+    assert_eq!(
+        stdout(&output),
+        "Locale          Messages  Untranslated  Missing  Translated\n\
+         en (reference)         3             0        -        100%\n\
+         uk                     2             1        1         33%\n"
+    );
+
+    let output = ftl(temp.path())
+        .args(["stats", "-l", "uk", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 0, "Done in");
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["reference_locale"], "en");
+    assert_eq!(json["locales"]["uk"]["percent"], 33);
+    assert!(json["locales"].get("en").is_none(), "{json}");
+
+    // `--fail-under` fails on a locale below it, after printing the numbers.
+    let output = ftl(temp.path())
+        .args(["stats", "--fail-under", "34"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 1, "Translated below 34%: uk (33%)");
+    assert!(stdout(&output).contains("uk  "), "{}", stdout(&output));
+
+    let output = ftl(temp.path())
+        .args(["stats", "--fail-under", "33"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 0, "Done in");
+
+    let output = ftl(temp.path())
+        .args(["stats", "--fail-under", "101"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 2, "101 is not in 0..=100");
+}
+
+#[test]
+fn stats_errors_exit_2() {
+    let temp = TempDir::new().unwrap();
+    write(&temp.path().join("locales/en/_default.ftl"), "hello = \n");
+    write(
+        &temp.path().join("locales/uk/_default.ftl"),
+        "hello = Привіт\n",
+    );
+
+    // A reference that does not parse cannot be counted.
+    let output = ftl(temp.path())
+        .args(["stats", "locales", "-l", "uk", "--reference-locale", "en"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 2, "error[syntax]");
+    assert_eq!(stdout(&output), "");
+
+    let output = ftl(temp.path())
+        .args(["stats", "locales", "--reference-locale", "xx"])
+        .output()
+        .unwrap();
+    assert_exit(&output, 2, "xx");
+
+    let output = ftl(temp.path()).arg("stats").output().unwrap();
+    assert_exit(&output, 2, "Missing locales path");
 }

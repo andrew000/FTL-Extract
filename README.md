@@ -44,6 +44,7 @@ Translate the placeholders, then keep everything in sync:
 ftl extract app app/locales -l en -l uk          # update .ftl files after code changes
 ftl stub app/locales/en app/stub.pyi             # generate a .pyi stub for autocompletion
 ftl check app/locales --code-path app            # validate translations in CI
+ftl stats app/locales                            # show how far each locale is translated
 ```
 
 The options can live in `pyproject.toml`, so the commands need no arguments:
@@ -69,7 +70,8 @@ code-path = "app"
 - [Configuration reference](https://ftl-extract.readthedocs.io/en/latest/configuration/)
 - [`ftl extract`](https://ftl-extract.readthedocs.io/en/latest/commands/extract/),
   [`ftl stub`](https://ftl-extract.readthedocs.io/en/latest/commands/stub/),
-  [`ftl check`](https://ftl-extract.readthedocs.io/en/latest/commands/check/)
+  [`ftl check`](https://ftl-extract.readthedocs.io/en/latest/commands/check/),
+  [`ftl stats`](https://ftl-extract.readthedocs.io/en/latest/commands/stats/)
 - [CI integration](https://ftl-extract.readthedocs.io/en/latest/ci/)
 - [FAQ](https://ftl-extract.readthedocs.io/en/latest/faq/)
 - [Changelog](https://github.com/andrew000/FTL-Extract/blob/master/CHANGELOG.md)

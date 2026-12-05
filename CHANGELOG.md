@@ -22,6 +22,10 @@
 
 ### Added
 
+- `ftl stats` shows how far each locale is translated: its messages, placeholders, messages missing against the
+  reference locale and the share translated. `--output-format json` prints the numbers for scripts, and
+  `--fail-under <PERCENT>` exits `1` when a locale is translated below it. It reads
+  `locales-path`, `languages` and `reference-locale` from `[tool.ftl-extract.check]`.
 - `ftl` warns about every key under `[tool.ftl-extract]` it does not know, such as a typo or a key a release
   removed: `Unknown key `tool.ftl-extract.extract.cache` in pyproject.toml is ignored`.
 - `ftl check --output-format github` prints every problem as a GitHub Actions annotation, so it shows up on its line

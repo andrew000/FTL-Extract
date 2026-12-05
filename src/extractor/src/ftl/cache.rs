@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 // Bump whenever `CacheOptions` or the cached key layout changes; older files are then ignored.
-pub(super) const CACHE_SCHEMA_VERSION: u32 = 7;
+pub(super) const CACHE_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub(super) struct CacheOptions {
@@ -489,12 +489,12 @@ mod tests {
         assert_eq!(
             cache_file_path(None),
             PathBuf::from(".ftl-extract-cache")
-                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v8.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("cache-dir"))),
             PathBuf::from("cache-dir")
-                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v8.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("custom.bin"))),

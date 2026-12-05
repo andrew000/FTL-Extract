@@ -12,7 +12,7 @@ use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -572,7 +572,12 @@ impl<'a> I18nMatcher<'a> {
             return Some(self.default_ftl_file.clone());
         };
 
-        let mut path = PathBuf::from(raw_path);
+        // Only the names: `./menu.ftl` and `menu.ftl` must be the same file, or `extract` would
+        // write it twice, once as each. `..` and absolute paths are refused below.
+        let mut path = Path::new(raw_path)
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .collect::<PathBuf>();
         if path.extension().is_none() {
             path.push(self.default_ftl_file.as_ref());
         }

@@ -91,6 +91,13 @@
 - On Windows, `ftl.exe` links the C runtime statically, so it no longer needs the Visual C++ Redistributable
   (`vcruntime140.dll`) and starts about 0.5 ms sooner.
 
+### Fixed
+
+- `_path="./menu.ftl"` and `_path="menu.ftl"` are now the same file. Before, `ftl extract` treated them as two: one
+  key with both spellings was a `key-path-conflict`, and keys of one file written both ways made it write the file
+  twice, replacing the translations with placeholders. `ftl check` reported such keys as `missing` and `stale`. The
+  extraction cache format changes, so the first run reads every file again.
+
 ### Performance
 
 `ftl extract` is faster again, most of all on projects where few modules call i18n. A project with 20 modules that

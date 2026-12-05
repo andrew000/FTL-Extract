@@ -1263,7 +1263,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert_eq!(first_stats.ftl_keys_added["en"], 2);
         assert!(
             cache_path
-                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v8.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
 
@@ -1470,7 +1470,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert!(extract(cfg).is_err());
         assert!(
             cache_path
-                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v8.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
     }
@@ -1558,6 +1558,40 @@ i18n.page.title(_path="pages/main.ftl")
             fs::read_to_string(locale_path.join("new.ftl"))
                 .unwrap()
                 .contains("moved = moved")
+        );
+    }
+
+    #[test]
+    fn test_extract_treats_a_dot_slash_path_as_the_same_file() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let locale_path = locales_path.join("en");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(&locale_path).unwrap();
+
+        // Two spellings of one file used to be two files: the second write replaced the first
+        // and the translations became placeholders.
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"b\", _path=\"./menu.ftl\")\ni18n.get(\"b\", _path=\"menu.ftl\")\n\
+             i18n.get(\"keep\", _path=\"menu.ftl\")\ni18n.get(\"c\", _path=\"./pages\")\n",
+        )
+        .unwrap();
+        fs::write(locale_path.join("menu.ftl"), "b = B\nkeep = Keep\n").unwrap();
+        fs::create_dir_all(locale_path.join("pages")).unwrap();
+        fs::write(locale_path.join("pages").join("_default.ftl"), "c = C\n").unwrap();
+
+        let stats = extract(config(code_path, locales_path)).unwrap();
+
+        assert!(
+            stats.ftl_files_changed.is_empty(),
+            "{:?}",
+            stats.ftl_files_changed
+        );
+        assert_eq!(
+            fs::read_to_string(locale_path.join("menu.ftl")).unwrap(),
+            "b = B\nkeep = Keep\n"
         );
     }
 

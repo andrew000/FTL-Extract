@@ -55,7 +55,7 @@ finds exactly the keys `ftl extract` finds.
 | `duplicates`   |                     | Messages or terms defined more than once in one locale, in one file or in several. Fluent keeps only one definition, and `ftl extract` refuses to run. |
 | `references`   |                     | `{ message }` or `{ -term }` references to entries that do not exist.   |
 | `untranslated` |                     | Messages that are still the placeholder `ftl extract` writes: the key alone (`button-help = button-help`) or the key followed only by variables (`welcome = welcome{ $name }`). |
-| `missing`      | yes                 | Keys used in code that the locale does not provide.                     |
+| `missing`      | yes                 | Keys used in code that the locale does not provide, and, as a warning, [f-string keys](../concepts/keys.md#keys-built-with-f-strings) that match no message of the locale. |
 | `stale`        | yes                 | Messages in the locale that code no longer uses.                        |
 | `kwargs`       | yes                 | Messages whose variables differ from the keyword arguments in code.     |
 | `parity`       |                     | Messages and `.ftl` files that a locale has and the [reference locale](#reference-locale) does not, or the other way round. |
@@ -113,7 +113,7 @@ mean the catalogue is untidy.
 | `syntax`       | `error` | The `.ftl` file cannot be loaded.                                 |
 | `duplicates`   | `error` | Fluent keeps only one of the definitions.                         |
 | `references`   | `error` | A message references something that does not exist.               |
-| `missing`      | `error` | Code uses a key the locale does not provide.                      |
+| `missing`      | `error` | Code uses a key the locale does not provide. An f-string key that matches nothing is a `warn`. |
 | `kwargs`       | `error` | Code passes different variables than the message expects.        |
 | `extraction`   | `error` | A Python file could not be analyzed, so other results are incomplete. |
 | `stale`        | `warn`  | The locale contains a key code no longer uses.                    |

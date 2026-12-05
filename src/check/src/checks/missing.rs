@@ -1,6 +1,6 @@
 use crate::checks::run_code_aware_check;
 use crate::parser::CheckLocaleCache;
-use crate::types::{CheckMissingConfig, CheckMissingResult, MissingKey};
+use crate::types::{CheckMissingConfig, CheckMissingResult, MissingKey, UnmatchedPattern};
 use anyhow::Result;
 use common::FastHashSet;
 use extractor::ftl::diagnostics::ExtractedCode;
@@ -15,6 +15,7 @@ pub fn check_missing_with_cache(
     extracted: &ExtractedCode,
 ) -> Result<CheckMissingResult> {
     let mut missing_keys = Vec::new();
+    let mut unmatched_patterns = Vec::new();
     for locale in cache.checked_locales() {
         let existing = existing_locale_keys(cache, locale)?;
         for code_key in &extracted.keys {
@@ -27,11 +28,25 @@ pub fn check_missing_with_cache(
                 });
             }
         }
+        for pattern in &extracted.patterns {
+            if !existing
+                .iter()
+                .any(|(key, ftl_path)| pattern.matches(key, ftl_path))
+            {
+                unmatched_patterns.push(UnmatchedPattern {
+                    locale: locale.clone(),
+                    pattern: pattern.pattern.clone(),
+                    expected_file_path: PathBuf::from(locale).join(&pattern.ftl_path),
+                    code_location: pattern.code_location.clone().into(),
+                });
+            }
+        }
     }
 
     Ok(CheckMissingResult {
         checked_locales: cache.checked_locales().to_vec(),
         missing_keys,
+        unmatched_patterns,
         extraction_errors: Vec::new(),
     })
 }
@@ -114,6 +129,77 @@ mod tests {
             result.missing_keys[0].code_location.as_ref().unwrap().line,
             Some(2)
         );
+    }
+
+    #[test]
+    fn test_check_missing_warns_about_an_f_string_key_that_matches_nothing() {
+        let temp = TempDir::new().unwrap();
+        write(
+            &temp.path().join("code/app.py"),
+            "i18n.get(f\"status-{kind}\")\n\ni18n.get(f\"menu-{name}\", _path=\"pages/main.ftl\")\n",
+        );
+        // `en` has both; `uk` has `menu-main` only in the wrong file and no `status-*` at all.
+        write(
+            &temp.path().join("locales/en/_default.ftl"),
+            "status-ok = OK\n",
+        );
+        write(
+            &temp.path().join("locales/en/pages/main.ftl"),
+            "menu-main = Main\n",
+        );
+        write(
+            &temp.path().join("locales/uk/_default.ftl"),
+            "# status-ok = OK\nmenu-main = Main\n",
+        );
+
+        let result =
+            check_missing(config(&temp, vec!["en".to_string(), "uk".to_string()])).unwrap();
+
+        assert!(result.missing_keys.is_empty());
+        let mut unmatched = result
+            .unmatched_patterns
+            .iter()
+            .map(|item| {
+                (
+                    item.locale.as_str(),
+                    item.pattern.as_str(),
+                    item.expected_file_path.clone(),
+                    item.code_location.line,
+                )
+            })
+            .collect::<Vec<_>>();
+        unmatched.sort();
+        assert_eq!(
+            unmatched,
+            [
+                (
+                    "uk",
+                    "menu-*",
+                    PathBuf::from("uk").join("pages/main.ftl"),
+                    Some(3)
+                ),
+                (
+                    "uk",
+                    "status-*",
+                    PathBuf::from("uk").join("_default.ftl"),
+                    Some(1)
+                ),
+            ]
+        );
+
+        let check = crate::types::CheckResult::from(result);
+        assert_eq!(check.diagnostics.len(), 2);
+        for diagnostic in &check.diagnostics {
+            assert_eq!(diagnostic.kind, crate::types::DiagnosticKind::Missing);
+            assert_eq!(diagnostic.severity, crate::types::Severity::Warn);
+            assert!(
+                diagnostic
+                    .message
+                    .contains("matches no message in locale `uk`"),
+                "{}",
+                diagnostic.message
+            );
+        }
     }
 
     #[test]

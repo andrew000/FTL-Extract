@@ -24,5 +24,5 @@ pub use types::{
     CheckSyntaxResult, CheckUntranslatedConfig, CheckUntranslatedResult, CodeExtractionError,
     Diagnostic, DiagnosticKind, KwargsMismatch, MissingKey, MissingReference, Severity,
     SeverityOverrides, SourceLocation, StaleKey, SyntaxError, TranslationSuggestion,
-    UntranslatedKey,
+    UnmatchedPattern, UntranslatedKey,
 };

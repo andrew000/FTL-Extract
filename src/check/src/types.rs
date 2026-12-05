@@ -308,6 +308,16 @@ pub struct MissingKey {
     pub code_location: Option<SourceLocation>,
 }
 
+/// An f-string key such as `i18n.get(f"status-{kind}")` whose pattern (`status-*`) matches no
+/// message of `locale` in its file: every key it builds is missing there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmatchedPattern {
+    pub locale: String,
+    pub pattern: String,
+    pub expected_file_path: PathBuf,
+    pub code_location: SourceLocation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeExtractionError {
     pub key: Option<String>,
@@ -319,6 +329,8 @@ pub struct CodeExtractionError {
 pub struct CheckMissingResult {
     pub checked_locales: Vec<String>,
     pub missing_keys: Vec<MissingKey>,
+    /// F-string keys that match no message of a locale in their file.
+    pub unmatched_patterns: Vec<UnmatchedPattern>,
     pub extraction_errors: Vec<CodeExtractionError>,
 }
 
@@ -530,6 +542,32 @@ impl From<CheckMissingResult> for CheckResult {
                 unused_kwargs: Vec::new(),
             })
             .collect::<Vec<_>>();
+
+        // A warning: the code may only build keys that some locales do not need.
+        diagnostics.extend(
+            result
+                .unmatched_patterns
+                .into_iter()
+                .map(|item| Diagnostic {
+                    severity: Severity::Warn,
+                    kind: DiagnosticKind::Missing,
+                    locale: Some(item.locale.clone()),
+                    key: Some(item.pattern.clone()),
+                    ftl_location: Some(SourceLocation {
+                        path: item.expected_file_path,
+                        line: None,
+                        column: None,
+                    }),
+                    code_location: Some(item.code_location),
+                    message: format!(
+                        "f-string key `{}` matches no message in locale `{}`",
+                        item.pattern, item.locale
+                    ),
+                    suggestions: Vec::new(),
+                    missing_kwargs: Vec::new(),
+                    unused_kwargs: Vec::new(),
+                }),
+        );
 
         diagnostics.extend(
             result

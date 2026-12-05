@@ -106,16 +106,18 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
     ```
 
 `--no-cache`
-:   Neither read nor write the extraction cache, which is on by default. `cache = false` in `pyproject.toml` does the
-    same. Cannot be combined with `--cache-path` or `--clear-cache`.
+:   Neither read nor write the extraction cache, which is on by default. Cannot be combined with `--cache-path` or
+    `--clear-cache`. `cache = false` in `pyproject.toml` turns the cache off too, unless a cache path or
+    clearing the cache is also asked for, on the command line or in `pyproject.toml`.
 
 `--cache-path <PATH>`
-:   A directory or file for the cache. Enables the cache, also over `cache = false` in `pyproject.toml`. In
-    `pyproject.toml` a relative path is resolved from the file's directory, which keeps the cache in one place
-    wherever `ftl` runs.
+:   A directory or file for the cache. Enables the cache, also over `cache = false` in `pyproject.toml`; so does a
+    `cache-path` key. In `pyproject.toml` a relative path is resolved from the file's directory, which keeps the
+    cache in one place wherever `ftl` runs.
 
 `--clear-cache`
-:   Delete the cache before running. Enables the cache, also over `cache = false` in `pyproject.toml`.
+:   Delete the cache before running. Enables the cache, also over `cache = false` in `pyproject.toml`; so does
+    `clear-cache = true`.
 
 ### The extraction cache
 

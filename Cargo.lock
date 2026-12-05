@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "check"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "common",
@@ -304,7 +304,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "check",
@@ -335,7 +335,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "common"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "fluent-syntax",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "extractor"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bincode-next",
@@ -1343,7 +1343,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stub"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "common",

@@ -5,12 +5,13 @@ use crate::ftl::utils::{FastHashMap, FastHashSet};
 use bincode_next::{Decode, Encode};
 use log::error;
 use std::fs;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 // Bump whenever `CacheOptions` or the cached key layout changes; older files are then ignored.
-pub(super) const CACHE_SCHEMA_VERSION: u32 = 4;
+pub(super) const CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub(super) struct CacheOptions {
@@ -27,6 +28,110 @@ pub(super) struct CacheFile {
     pub(super) schema_version: u32,
     pub(super) options: CacheOptions,
     pub(super) files: FastHashMap<String, CachedPyFile>,
+    /// Locales `extract` found nothing to do in, keyed by [`file_cache_key`] of the locale
+    /// directory.
+    pub(super) locales: FastHashMap<String, CachedLocale>,
+}
+
+/// A locale directory as `extract` left it after a run that changed nothing in it: no key
+/// added, updated or commented out, no file rewritten. While the inputs and the files are the
+/// same, the next run would change nothing either, so it skips the locale.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub(super) struct CachedLocale {
+    /// [`locale_inputs`] of the run: the keys found in code and the settings that shape the
+    /// output.
+    pub(super) inputs: u128,
+    /// Every `.ftl` file of the locale, as listed and stat-ed before it was read.
+    pub(super) files: Vec<CachedFtlFile>,
+    /// Messages stored in the locale, for the statistics of a skipped run.
+    pub(super) stored_keys_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub(super) struct CachedFtlFile {
+    /// Relative to the locale directory, with `/` separators.
+    pub(super) path: String,
+    pub(super) size: u64,
+    pub(super) modified_ns: u128,
+}
+
+/// The `.ftl` files of a locale with their size and modification time, in listing order.
+/// Taken from the directory listing, so they cost no call per file on Windows.
+pub(super) fn ftl_file_states(
+    locale_dir: &Path,
+    entries: &[(PathBuf, fs::Metadata)],
+) -> Vec<CachedFtlFile> {
+    entries
+        .iter()
+        .map(|(path, metadata)| CachedFtlFile {
+            path: file_cache_key(path.strip_prefix(locale_dir).unwrap_or(path)),
+            size: metadata.len(),
+            modified_ns: file_modified_ns(metadata),
+        })
+        .collect()
+}
+
+/// A fingerprint of everything besides the `.ftl` files that decides what `extract` writes for
+/// a locale: each key found in code (name, `_path`, variables, whether a call passes
+/// `**kwargs`), the comment mode and the line endings. The other settings are part of the
+/// cache options, and a cache with other options is discarded.
+///
+/// Each key is hashed on its own, by two independently seeded SipHash runs that make a 128-bit
+/// value, and the values are added up, so the keys need no sorting and are hashed in parallel.
+/// A collision, which would skip a locale that has work to do, is out of reach. The value only
+/// has to be the same within one build of `ftl`: the cache file is named after the version.
+pub(super) fn locale_inputs(
+    in_code_fluent_keys: &FastHashMap<String, FluentKey>,
+    comment_mode: &impl std::fmt::Debug,
+    line_endings: &impl std::fmt::Debug,
+) -> u128 {
+    use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+
+    let keys = in_code_fluent_keys
+        .par_iter()
+        .map(|(_, key)| {
+            hash128(|hasher| {
+                key.key.hash(hasher);
+                key.path.hash(hasher);
+                if let FluentEntry::Message(message) = key.entry.as_ref()
+                    && let Some(pattern) = &message.value
+                {
+                    for element in &pattern.elements {
+                        if let fluent_syntax::ast::PatternElement::Placeable {
+                            expression:
+                                fluent_syntax::ast::Expression::Inline(
+                                    fluent_syntax::ast::InlineExpression::VariableReference { id },
+                                ),
+                        } = element
+                        {
+                            id.name.hash(hasher);
+                        }
+                    }
+                }
+                key.kwargs_unknown.is_some().hash(hasher);
+            })
+        })
+        .reduce(|| 0, u128::wrapping_add);
+    hash128(|hasher| {
+        format!("{comment_mode:?}").hash(hasher);
+        format!("{line_endings:?}").hash(hasher);
+        in_code_fluent_keys.len().hash(hasher);
+        keys.hash(hasher);
+    })
+}
+
+/// Hashes what `write` feeds in with two independently seeded SipHash runs.
+fn hash128(write: impl Fn(&mut std::hash::DefaultHasher)) -> u128 {
+    use std::hash::Hasher;
+
+    let mut halves = [0u64; 2];
+    for (seed, half) in halves.iter_mut().enumerate() {
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write_usize(seed);
+        write(&mut hasher);
+        *half = hasher.finish();
+    }
+    (u128::from(halves[0]) << 64) | u128::from(halves[1])
 }
 
 #[derive(Clone, Debug, Encode, Decode)]
@@ -117,6 +222,7 @@ pub(super) fn load_cache(path: &Path, options: &CacheOptions, clear_cache: bool)
             schema_version: CACHE_SCHEMA_VERSION,
             options: options.clone(),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         };
     };
 
@@ -133,6 +239,7 @@ pub(super) fn load_cache(path: &Path, options: &CacheOptions, clear_cache: bool)
             schema_version: CACHE_SCHEMA_VERSION,
             options: options.clone(),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         },
     }
 }
@@ -308,12 +415,12 @@ mod tests {
         assert_eq!(
             cache_file_path(None),
             PathBuf::from(".ftl-extract-cache")
-                .join(format!("extract-{}-v4.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("cache-dir"))),
             PathBuf::from("cache-dir")
-                .join(format!("extract-{}-v4.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("custom.bin"))),
@@ -341,6 +448,7 @@ mod tests {
             schema_version: CACHE_SCHEMA_VERSION,
             options: opts.clone(),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         };
         cache.files.insert("app.py".to_string(), cached_file);
 
@@ -410,6 +518,7 @@ mod tests {
             schema_version: CACHE_SCHEMA_VERSION,
             options: none.clone(),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         };
         let mut keys_map = FastHashMap::default();
         let key = fluent_key();
@@ -516,6 +625,7 @@ mod tests {
             schema_version: CACHE_SCHEMA_VERSION,
             options: options("_default.ftl"),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         };
 
         // The parent of the cache file is a file, so the directory cannot be created.

@@ -1,5 +1,6 @@
 include Cargo.toml
 include Cargo.lock
+include .cargo/config.toml
 graft src
 prune tests
 prune src/cli/tests

@@ -9,6 +9,8 @@
 - Without `cache-path`, the cache goes to `.ftl-extract-cache/` next to `pyproject.toml` instead of the current
   directory, so running `ftl` from a subdirectory reuses it. Without `pyproject.toml` it stays in the current
   directory. The directory gets a `.gitignore` that ignores everything in it.
+- On Windows, `ftl.exe` links the C runtime statically, so it no longer needs the Visual C++ Redistributable
+  (`vcruntime140.dll`) and starts about 0.5 ms sooner.
 
 ### Performance
 

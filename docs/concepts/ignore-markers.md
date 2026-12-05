@@ -8,7 +8,7 @@ Python, which the extractor cannot see. A comment marker directly above a messag
 balance = balance
 
 # ftl-extract: ignore stale
-dynamic-key = Built from an f-string in Python
+dynamic-key = Built at run time in Python
 
 # ftl-extract: ignore all
 brand = brand
@@ -39,8 +39,11 @@ code used it.
 
 ## Dynamic keys
 
+A key the code builds with an f-string needs no marker: it is a [pattern](keys.md#keys-built-with-f-strings). Mark
+the messages of keys built any other way:
+
 ```python
-i18n.get(f"status-{kind}")
+i18n.get(STATUS_KEYS[kind])
 ```
 
 ```ftl

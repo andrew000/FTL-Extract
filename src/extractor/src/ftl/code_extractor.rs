@@ -1,9 +1,11 @@
 use crate::ftl::cache::{
-    CacheFile, CacheUpdate, cache_file_path, cache_options, cached_file_to_keys, file_cache_key,
-    file_modified_ns, keys_to_cached_file, load_cache, save_cache,
+    CacheFile, CacheUpdate, cache_file_path, cache_options, cached_file_patterns,
+    cached_file_to_keys, file_cache_key, file_modified_ns, keys_to_cached_file, load_cache,
+    save_cache,
 };
 use crate::ftl::diagnostics::{
-    CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic, ExtractionDiagnosticKind,
+    CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic,
+    ExtractionDiagnosticKind, KeyPattern, dedup_patterns,
 };
 use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, merge_key_occurrence};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
@@ -251,7 +253,11 @@ struct ParseOptions<'a> {
     default_ftl_file: &'a Path,
 }
 
-type ParsedFile = (FastHashMap<String, FluentKey>, Vec<ExtractionDiagnostic>);
+type ParsedFile = (
+    FastHashMap<String, FluentKey>,
+    Vec<KeyPattern>,
+    Vec<ExtractionDiagnostic>,
+);
 
 fn file_diagnostic(
     kind: ExtractionDiagnosticKind,
@@ -301,18 +307,24 @@ fn may_call_i18n_key(content: &[u8], i18n_keys: &FastHashSet<String>) -> bool {
 
 fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedFile {
     if file_size == 0 {
-        return (FastHashMap::default(), Vec::new());
+        return (FastHashMap::default(), Vec::new(), Vec::new());
     }
 
     // A plain read: Python sources are small, and mapping a file costs more than reading it
     // (measured on Windows, where most of the time is spent opening the file anyway).
     let content = match fs::read(file) {
         Ok(content) => content,
-        Err(err) => return (FastHashMap::default(), vec![read_error(file, &err)]),
+        Err(err) => {
+            return (
+                FastHashMap::default(),
+                Vec::new(),
+                vec![read_error(file, &err)],
+            );
+        }
     };
 
     if !may_call_i18n_key(&content, options.i18n_keys) {
-        return (FastHashMap::default(), Vec::new());
+        return (FastHashMap::default(), Vec::new(), Vec::new());
     }
 
     let code = match std::str::from_utf8(&content) {
@@ -323,6 +335,7 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
             let location = LineIndex::new(valid).line_column(valid, valid.len());
             return (
                 FastHashMap::default(),
+                Vec::new(),
                 vec![file_diagnostic(
                     ExtractionDiagnosticKind::InvalidUtf8,
                     file,
@@ -338,6 +351,7 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
             let location = LineIndex::new(code).line_column(code, err.location.start().to_usize());
             return (
                 FastHashMap::default(),
+                Vec::new(),
                 vec![file_diagnostic(
                     ExtractionDiagnosticKind::ParseError,
                     file,
@@ -360,7 +374,7 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
 
     matcher.visit_body(module.suite());
 
-    (matcher.fluent_keys, matcher.diagnostics)
+    (matcher.fluent_keys, matcher.patterns, matcher.diagnostics)
 }
 
 fn extract_from_file(
@@ -369,6 +383,7 @@ fn extract_from_file(
     cache: Option<&CacheFile>,
 ) -> (
     FastHashMap<String, FluentKey>,
+    Vec<KeyPattern>,
     Vec<ExtractionDiagnostic>,
     Option<CacheUpdate>,
 ) {
@@ -378,14 +393,19 @@ fn extract_from_file(
     if let Some(cached) = cached_file
         .filter(|cached| cached.size == file.size && cached.modified_ns == file.modified_ns)
     {
-        return (cached_file_to_keys(cached), Vec::new(), None);
+        return (
+            cached_file_to_keys(cached),
+            cached_file_patterns(cached),
+            Vec::new(),
+            None,
+        );
     }
 
-    let (keys, diagnostics) = parse_file(&file.path, file.size, options);
+    let (keys, patterns, diagnostics) = parse_file(&file.path, file.size, options);
 
     // Without a cache there is nothing to update, and converting the keys would only copy them.
     if cache.is_none() {
-        return (keys, diagnostics, None);
+        return (keys, patterns, diagnostics, None);
     }
 
     // A file with problems is never cached, so they are reported again on the next run.
@@ -393,15 +413,16 @@ fn extract_from_file(
         let update = cached_file
             .is_some()
             .then_some(CacheUpdate::Remove(cache_key));
-        return (keys, diagnostics, update);
+        return (keys, patterns, diagnostics, update);
     }
 
     // Files without keys are cached too, with an empty key list: most files of a project have
     // none, and without an entry each of them would be read and parsed again on every run.
-    let cached_file = keys_to_cached_file(file.size, file.modified_ns, &keys);
+    let cached_file = keys_to_cached_file(file.size, file.modified_ns, &keys, &patterns);
 
     (
         keys,
+        patterns,
         diagnostics,
         Some(CacheUpdate::Upsert(cache_key, cached_file)),
     )
@@ -428,6 +449,8 @@ fn merge_fluent_key(
 /// Result of scanning a code tree for Fluent keys.
 pub(crate) struct CodeExtraction {
     pub(crate) keys: FastHashMap<String, FluentKey>,
+    /// Keys built with f-strings, sorted, one per pattern and file.
+    pub(crate) patterns: Vec<KeyPattern>,
     pub(crate) diagnostics: Vec<ExtractionDiagnostic>,
     /// Number of Python files that were scanned.
     pub(crate) py_files_count: usize,
@@ -547,22 +570,24 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
     };
 
     // Parallel Map-Reduce
-    let (fluent_keys, mut diagnostics, cache_updates): (
+    let (fluent_keys, mut patterns, mut diagnostics, cache_updates): (
         FastHashMap<String, FluentKey>,
+        Vec<KeyPattern>,
         Vec<ExtractionDiagnostic>,
         Vec<CacheUpdate>,
     ) = py_files
         .par_iter()
         .fold(
-            || (FastHashMap::default(), Vec::new(), Vec::new()),
-            |(mut acc, mut diagnostics, mut updates), file| {
-                let (keys, mut file_diagnostics, cache_update) =
+            || (FastHashMap::default(), Vec::new(), Vec::new(), Vec::new()),
+            |(mut acc, mut patterns, mut diagnostics, mut updates), file| {
+                let (keys, mut file_patterns, mut file_diagnostics, cache_update) =
                     extract_from_file(file, parse_options, cache);
 
-                if !keys.is_empty() {
+                if !keys.is_empty() || !file_patterns.is_empty() {
                     py_files_with_keys.fetch_add(1, Ordering::Relaxed);
                 }
 
+                patterns.append(&mut file_patterns);
                 diagnostics.append(&mut file_diagnostics);
                 if let Some(update) = cache_update {
                     updates.push(update);
@@ -579,16 +604,16 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
                     }
                 }
 
-                (acc, diagnostics, updates)
+                (acc, patterns, diagnostics, updates)
             },
         )
         .reduce(
-            || (FastHashMap::default(), Vec::new(), Vec::new()),
+            || (FastHashMap::default(), Vec::new(), Vec::new(), Vec::new()),
             |a, b| {
                 // Merge the smaller map into the larger one for efficiency.
                 let (
-                    (mut target, mut target_diagnostics, mut target_updates),
-                    (source, source_diagnostics, source_updates),
+                    (mut target, mut target_patterns, mut target_diagnostics, mut target_updates),
+                    (source, source_patterns, source_diagnostics, source_updates),
                 ) = if a.0.len() > b.0.len() {
                     (a, b)
                 } else {
@@ -598,12 +623,15 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
                 for (key, fluent_key) in source {
                     merge_fluent_key(&mut target, &mut target_diagnostics, key, fluent_key);
                 }
+                target_patterns.extend(source_patterns);
                 target_diagnostics.extend(source_diagnostics);
                 target_updates.extend(source_updates);
 
-                (target, target_diagnostics, target_updates)
+                (target, target_patterns, target_diagnostics, target_updates)
             },
         );
+
+    dedup_patterns(&mut patterns);
 
     // Every field takes part, so the order (and the full `Extraction aborted` text) is the
     // same on every run once the messages themselves are deterministic.
@@ -618,6 +646,7 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
     Ok((
         CodeExtraction {
             keys: fluent_keys,
+            patterns,
             diagnostics,
             py_files_count: py_files.len(),
             py_files_with_keys: py_files_with_keys.load(Ordering::Relaxed),
@@ -719,6 +748,7 @@ pub fn extract_code_with_diagnostics_cached(
 
     Ok(ExtractedCode {
         keys,
+        patterns: extraction.patterns,
         diagnostics: extraction.diagnostics,
         py_files_count: extraction.py_files_count,
     })
@@ -1320,7 +1350,7 @@ i18n.get("hello", _path="two.ftl")
         std::fs::write(&no_key, "print('hello')").unwrap();
 
         for path in [&empty, &no_key] {
-            let (keys, diagnostics) =
+            let (keys, _, diagnostics) =
                 super::parse_file(path, std::fs::metadata(path).unwrap().len(), i18n_options());
             assert!(keys.is_empty());
             assert!(diagnostics.is_empty(), "{}", path.display());
@@ -1364,7 +1394,7 @@ i18n.get("ok")
             default_ftl_file: &DEFAULT_FTL,
         };
 
-        let (keys, diagnostics) =
+        let (keys, _, diagnostics) =
             super::parse_file(&file, std::fs::metadata(&file).unwrap().len(), options);
 
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1379,7 +1409,7 @@ i18n.get("ok")
         let invalid_utf8 = temp.path().join("invalid_utf8.py");
         std::fs::write(&invalid_utf8, b"x = 1\ni18n.get('\xFF')").unwrap();
 
-        let (keys, diagnostics) = super::parse_file(
+        let (keys, _, diagnostics) = super::parse_file(
             &invalid_utf8,
             std::fs::metadata(&invalid_utf8).unwrap().len(),
             i18n_options(),
@@ -1408,7 +1438,7 @@ i18n.get("ok")
         let invalid_python = temp.path().join("invalid_python.py");
         std::fs::write(&invalid_python, "x = 1\ni18n.get(\"ok\")\ni18n.get(\n").unwrap();
 
-        let (keys, diagnostics) = super::parse_file(
+        let (keys, _, diagnostics) = super::parse_file(
             &invalid_python,
             std::fs::metadata(&invalid_python).unwrap().len(),
             i18n_options(),
@@ -1435,7 +1465,7 @@ i18n.get("ok")
         let temp = TempDir::new().unwrap();
         let missing = temp.path().join("missing.py");
 
-        let (keys, diagnostics) = super::parse_file(&missing, 1, i18n_options());
+        let (keys, _, diagnostics) = super::parse_file(&missing, 1, i18n_options());
 
         assert!(keys.is_empty());
         assert_eq!(diagnostics.len(), 1);
@@ -1494,7 +1524,8 @@ i18n.get("ok")
         };
 
         // Without a cache the keys are not converted for one.
-        let (keys, diagnostics, update) = super::extract_from_file(&py_file, i18n_options(), None);
+        let (keys, _, diagnostics, update) =
+            super::extract_from_file(&py_file, i18n_options(), None);
         assert!(keys.contains_key("hello"));
         assert!(diagnostics.is_empty());
         assert!(update.is_none());
@@ -1512,13 +1543,13 @@ i18n.get("ok")
             files: FastHashMap::default(),
             locales: FastHashMap::default(),
         };
-        let (_, _, update) = super::extract_from_file(&py_file, i18n_options(), Some(&cache));
+        let (_, _, _, update) = super::extract_from_file(&py_file, i18n_options(), Some(&cache));
         let Some(super::CacheUpdate::Upsert(cache_key, cached_file)) = update else {
             panic!("expected cache upsert")
         };
         cache.files.insert(cache_key, cached_file);
 
-        let (cached_keys, _, cached_update) =
+        let (cached_keys, _, _, cached_update) =
             super::extract_from_file(&py_file, i18n_options(), Some(&cache));
         assert!(cached_keys.contains_key("hello"));
         assert!(cached_update.is_none());
@@ -1531,7 +1562,7 @@ i18n.get("ok")
             modified_ns: super::file_modified_ns(&metadata),
         };
         // A file without keys is cached as well, so the next run neither reads nor parses it.
-        let (empty_keys, _, keyless_update) =
+        let (empty_keys, _, _, keyless_update) =
             super::extract_from_file(&changed, i18n_options(), Some(&cache));
         assert!(empty_keys.is_empty());
         let Some(super::CacheUpdate::Upsert(cache_key, keyless_file)) = keyless_update else {
@@ -1539,7 +1570,7 @@ i18n.get("ok")
         };
         cache.files.insert(cache_key, keyless_file);
 
-        let (cached_empty, _, keyless_hit) =
+        let (cached_empty, _, _, keyless_hit) =
             super::extract_from_file(&changed, i18n_options(), Some(&cache));
         assert!(cached_empty.is_empty());
         assert!(keyless_hit.is_none());
@@ -1552,7 +1583,7 @@ i18n.get("ok")
             size: metadata.len(),
             modified_ns: super::file_modified_ns(&metadata),
         };
-        let (regained_keys, _, regained_update) =
+        let (regained_keys, _, _, regained_update) =
             super::extract_from_file(&regained, i18n_options(), Some(&cache));
         assert!(regained_keys.contains_key("hello-again"));
         assert!(matches!(
@@ -1568,7 +1599,7 @@ i18n.get("ok")
             size: metadata.len(),
             modified_ns: super::file_modified_ns(&metadata),
         };
-        let (broken_keys, broken_diagnostics, broken_update) =
+        let (broken_keys, _, broken_diagnostics, broken_update) =
             super::extract_from_file(&broken, i18n_options(), Some(&cache));
         assert!(broken_keys.is_empty());
         assert_eq!(broken_diagnostics.len(), 1);

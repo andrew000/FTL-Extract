@@ -2,7 +2,9 @@
 
 use crate::ftl::code_extractor::kwargs_from_key;
 use crate::ftl::consts;
-use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic, ExtractionDiagnosticKind};
+use crate::ftl::diagnostics::{
+    CodeLocation, ExtractionDiagnostic, ExtractionDiagnosticKind, KeyPattern,
+};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use common::{IgnoreMarker, LineIndex};
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
@@ -244,6 +246,61 @@ pub(crate) struct I18nMatcher<'a> {
     line_index: LineIndex,
     pub(crate) diagnostics: Vec<ExtractionDiagnostic>,
     pub(crate) fluent_keys: FastHashMap<String, FluentKey>,
+    /// Keys built with f-strings, in source order.
+    pub(crate) patterns: Vec<KeyPattern>,
+}
+
+/// The key a call passes as its first positional argument.
+enum KeyArgument {
+    /// A string literal, or an f-string without placeholders.
+    Literal(String),
+    /// An f-string: its text with a `*` for each placeholder.
+    Pattern(String),
+}
+
+/// The key of `i18n("key")` or `i18n.get("key")`. `None` when there is none to read: no
+/// positional argument (`i18n(*args)`, `i18n(key="x")`), another expression, or an f-string that
+/// starts with a placeholder, which would match nearly every key.
+fn key_argument(expr: &ruff_python_ast::ExprCall) -> Option<KeyArgument> {
+    use ruff_python_ast::{FStringPartRef, InterpolatedStringElement};
+
+    let arg = expr.arguments.find_positional(0)?;
+    if let Some(literal) = arg.as_string_literal_expr() {
+        return Some(KeyArgument::Literal(literal.value.to_string()));
+    }
+
+    let f_string = arg.as_f_string_expr()?;
+    let mut pattern = String::new();
+    let mut has_placeholder = false;
+    for part in f_string.value.iter() {
+        match part {
+            FStringPartRef::Literal(literal) => pattern.push_str(&literal.value),
+            FStringPartRef::FString(f_string) => {
+                for element in f_string.elements.iter() {
+                    match element {
+                        InterpolatedStringElement::Literal(literal) => {
+                            pattern.push_str(&literal.value);
+                        }
+                        // `{a}{b}` is one `*`: both may be empty.
+                        InterpolatedStringElement::Interpolation(_) => {
+                            has_placeholder = true;
+                            if !pattern.ends_with('*') {
+                                pattern.push('*');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_placeholder {
+        return Some(KeyArgument::Literal(pattern));
+    }
+    if pattern.starts_with('*') {
+        return None;
+    }
+    Some(KeyArgument::Pattern(pattern))
 }
 
 impl<'a> SourceOrderVisitor<'a> for I18nMatcher<'a> {
@@ -294,6 +351,7 @@ impl<'a> I18nMatcher<'a> {
             line_index: LineIndex::new(source),
             diagnostics: Vec::new(),
             fluent_keys: FastHashMap::default(),
+            patterns: Vec::new(),
         }
     }
     #[inline]
@@ -312,16 +370,7 @@ impl<'a> I18nMatcher<'a> {
     }
     #[inline]
     fn process_name_call(&mut self, expr: &ruff_python_ast::ExprCall) {
-        // `find_positional` is `None` for `i18n(*args)`, `i18n(**kwargs)` and `i18n(key="x")`:
-        // there is no key to extract, and `is_empty()` alone does not rule those out.
-        let Some(arg) = expr.arguments.find_positional(0) else {
-            return;
-        };
-        let Some(literal) = arg.as_string_literal_expr() else {
-            return;
-        };
-
-        self.add_fluent_key(expr, literal.value.to_string());
+        self.add_key_argument(expr);
     }
     #[inline]
     fn process_attribute_name_call(
@@ -362,16 +411,46 @@ impl<'a> I18nMatcher<'a> {
     }
     #[inline]
     fn process_i18n_key_call_get_literal(&mut self, expr: &ruff_python_ast::ExprCall) {
-        // Same as `process_name_call`: `i18n.get(*args)` and `i18n.get(key="x")` have no
-        // positional argument even though `arguments` is not empty.
-        let Some(arg) = expr.arguments.find_positional(0) else {
-            return;
-        };
-        let Some(literal) = arg.as_string_literal_expr() else {
-            return;
-        };
+        self.add_key_argument(expr);
+    }
 
-        self.add_fluent_key(expr, literal.value.to_string());
+    /// Adds the key `i18n("key")` or `i18n.get("key")` passes, or its pattern for an f-string.
+    fn add_key_argument(&mut self, expr: &ruff_python_ast::ExprCall) {
+        match key_argument(expr) {
+            Some(KeyArgument::Literal(key)) => self.add_fluent_key(expr, key),
+            Some(KeyArgument::Pattern(pattern)) => {
+                let key_pattern = KeyPattern {
+                    pattern,
+                    ftl_path: self.call_ftl_path(expr).as_ref().clone(),
+                    code_location: self.code_location(expr),
+                };
+                self.patterns.push(key_pattern);
+            }
+            None => {}
+        }
+    }
+
+    /// The `.ftl` file a call puts its key in: `_path=` when it is a non-empty string, with the
+    /// default file name added to a path without an extension; otherwise the default file.
+    fn call_ftl_path(&self, expr: &ruff_python_ast::ExprCall) -> Arc<PathBuf> {
+        let path_literal = expr.arguments.keywords.iter().rev().find_map(|kw| {
+            kw.arg
+                .as_ref()
+                .filter(|arg| arg.as_str() == consts::PATH_LITERAL)
+                .and_then(|_| kw.value.as_string_literal_expr())
+                .map(|literal| literal.value.to_str())
+                .filter(|raw_path| !raw_path.is_empty())
+        });
+        match path_literal {
+            Some(raw_path) => {
+                let mut path = PathBuf::from(raw_path);
+                if path.extension().is_none() {
+                    path.push(self.default_ftl_file.as_ref());
+                }
+                Arc::new(path)
+            }
+            None => self.default_ftl_file.clone(),
+        }
     }
     #[inline]
     fn process_i18n_key_call_attrs(
@@ -401,7 +480,7 @@ impl<'a> I18nMatcher<'a> {
     }
     #[inline]
     fn create_fluent_key(&self, expr: &ruff_python_ast::ExprCall, key: String) -> FluentKey {
-        let mut path = self.default_ftl_file.clone();
+        let path = self.call_ftl_path(expr);
         let mut kwargs: Vec<String> = Vec::new();
         let mut kwargs_unknown = None;
 
@@ -412,19 +491,7 @@ impl<'a> I18nMatcher<'a> {
                 continue;
             };
 
-            if arg.as_str() == consts::PATH_LITERAL {
-                if let Some(literal) = kw.value.as_string_literal_expr() {
-                    let raw_path = literal.value.to_str();
-
-                    if !raw_path.is_empty() {
-                        let mut p = PathBuf::from(raw_path);
-                        if p.extension().is_none() {
-                            p.push(self.default_ftl_file.as_ref());
-                        }
-                        path = Arc::new(p);
-                    }
-                }
-            } else if !self.ignore_kwargs.contains(arg.as_str()) {
+            if arg.as_str() != consts::PATH_LITERAL && !self.ignore_kwargs.contains(arg.as_str()) {
                 kwargs.push(arg.to_string());
             }
         }
@@ -739,5 +806,87 @@ mod tests {
         // So does an empty `_path`.
         let (keys, _) = run("i18n.get(\"hello\", _path=\"\")\n");
         assert_eq!(*keys["hello"].path, PathBuf::from("_default.ftl"));
+    }
+
+    /// The patterns of the f-string keys in `source`, with their files.
+    fn patterns(source: &str) -> Vec<(String, PathBuf)> {
+        let module = ruff_python_parser::parse_module(source).unwrap();
+        let mut matcher = I18nMatcher::new(
+            PathBuf::from("app.py"),
+            source,
+            PathBuf::from("_default.ftl"),
+            &I18N,
+            &EMPTY,
+            &EMPTY,
+            &EMPTY,
+        );
+        matcher.visit_body(module.suite());
+        assert!(matcher.fluent_keys.is_empty(), "{:?}", matcher.fluent_keys);
+        matcher
+            .patterns
+            .into_iter()
+            .map(|pattern| (pattern.pattern, pattern.ftl_path))
+            .collect()
+    }
+
+    #[test]
+    fn test_f_string_keys_become_patterns() {
+        let default = PathBuf::from("_default.ftl");
+        assert_eq!(
+            patterns("i18n.get(f\"status-{kind}\")\ni18n(f\"menu-{a}-title\", count=1)\n"),
+            [
+                ("status-*".to_string(), default.clone()),
+                ("menu-*-title".to_string(), default.clone()),
+            ]
+        );
+        // Adjacent placeholders are one `*`; conversions and format specs change nothing.
+        assert_eq!(
+            patterns("i18n.get(f\"a-{x!r}{y:>3}-b\")\n"),
+            [("a-*-b".to_string(), default.clone())]
+        );
+        // Implicit concatenation with plain strings is one key.
+        assert_eq!(
+            patterns("i18n.get(\"menu-\" f\"{x}\" \"-title\")\n"),
+            [("menu-*-title".to_string(), default.clone())]
+        );
+        // `_path` puts the pattern in its file, as for a plain key.
+        assert_eq!(
+            patterns("i18n.get(f\"page-{x}\", _path=\"pages\")\n"),
+            [(
+                "page-*".to_string(),
+                PathBuf::from("pages").join("_default.ftl")
+            )]
+        );
+        // A pattern that starts with a placeholder would match nearly any key.
+        assert_eq!(
+            patterns("i18n.get(f\"{x}-title\")\ni18n.get(f\"{x}\")\n"),
+            []
+        );
+    }
+
+    #[test]
+    fn test_an_attribute_call_names_its_key_whatever_its_arguments() {
+        let source = "i18n.menu(f\"x-{y}\")\n";
+        let module = ruff_python_parser::parse_module(source).unwrap();
+        let mut matcher = I18nMatcher::new(
+            PathBuf::from("app.py"),
+            source,
+            PathBuf::from("_default.ftl"),
+            &I18N,
+            &EMPTY,
+            &EMPTY,
+            &EMPTY,
+        );
+        matcher.visit_body(module.suite());
+        assert!(matcher.fluent_keys.contains_key("menu"));
+        assert!(matcher.patterns.is_empty());
+    }
+
+    #[test]
+    fn test_an_f_string_without_placeholders_is_a_plain_key() {
+        let (keys, _) = run("i18n.get(f\"hello\")\ni18n.get(\"wor\" f\"ld\")\n");
+        let mut names = keys.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["hello", "world"]);
     }
 }

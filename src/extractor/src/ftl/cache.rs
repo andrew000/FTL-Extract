@@ -1,6 +1,6 @@
 use crate::ftl::code_extractor::kwargs_from_key;
 use crate::ftl::consts::DEFAULT_CACHE_DIR;
-use crate::ftl::diagnostics::CodeLocation;
+use crate::ftl::diagnostics::{CodeLocation, KeyPattern};
 use crate::ftl::matcher::{FluentEntry, FluentKey, code_message};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use bincode_next::{Decode, Encode};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 // Bump whenever `CacheOptions` or the cached key layout changes; older files are then ignored.
-pub(super) const CACHE_SCHEMA_VERSION: u32 = 5;
+pub(super) const CACHE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub(super) struct CacheOptions {
@@ -74,7 +74,7 @@ pub(super) fn ftl_file_states(
 
 /// A fingerprint of everything besides the `.ftl` files that decides what `extract` writes for
 /// a locale: each key found in code (name, `_path`, variables, whether a call passes
-/// `**kwargs`), the comment mode and the line endings. The other settings are part of the
+/// `**kwargs`), each f-string pattern and its file, the comment mode and the line endings. The other settings are part of the
 /// cache options, and a cache with other options is discarded.
 ///
 /// Each key is hashed on its own, by two independently seeded SipHash runs that make a 128-bit
@@ -83,6 +83,7 @@ pub(super) fn ftl_file_states(
 /// has to be the same within one build of `ftl`: the cache file is named after the version.
 pub(super) fn locale_inputs(
     in_code_fluent_keys: &FastHashMap<String, FluentKey>,
+    patterns: &[KeyPattern],
     comment_mode: &impl std::fmt::Debug,
     line_endings: &impl std::fmt::Debug,
 ) -> u128 {
@@ -118,6 +119,11 @@ pub(super) fn locale_inputs(
         format!("{line_endings:?}").hash(hasher);
         in_code_fluent_keys.len().hash(hasher);
         keys.hash(hasher);
+        // Sorted and one per pattern and file, so the order is stable; call sites do not count.
+        for pattern in patterns {
+            pattern.pattern.hash(hasher);
+            pattern.ftl_path.hash(hasher);
+        }
     })
 }
 
@@ -140,6 +146,17 @@ pub(super) struct CachedPyFile {
     pub(super) size: u64,
     pub(super) modified_ns: u128,
     keys: Vec<CachedFluentKey>,
+    patterns: Vec<CachedKeyPattern>,
+}
+
+/// A [`KeyPattern`] found in a file; its call site is in the file the entry is for.
+#[derive(Clone, Debug, Encode, Decode)]
+struct CachedKeyPattern {
+    pattern: String,
+    code_path: PathBuf,
+    ftl_path: PathBuf,
+    line: usize,
+    column: usize,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]
@@ -357,10 +374,27 @@ pub(super) fn cached_file_to_keys(cached: &CachedPyFile) -> FastHashMap<String, 
     keys
 }
 
+pub(super) fn cached_file_patterns(cached: &CachedPyFile) -> Vec<KeyPattern> {
+    cached
+        .patterns
+        .iter()
+        .map(|cached| KeyPattern {
+            pattern: cached.pattern.clone(),
+            ftl_path: cached.ftl_path.clone(),
+            code_location: CodeLocation {
+                path: cached.code_path.clone(),
+                line: cached.line,
+                column: cached.column,
+            },
+        })
+        .collect()
+}
+
 pub(super) fn keys_to_cached_file(
     size: u64,
     modified_ns: u128,
     keys: &FastHashMap<String, FluentKey>,
+    patterns: &[KeyPattern],
 ) -> CachedPyFile {
     CachedPyFile {
         size,
@@ -369,6 +403,16 @@ pub(super) fn keys_to_cached_file(
             .values()
             .cloned()
             .map(fluent_key_to_cached_key)
+            .collect(),
+        patterns: patterns
+            .iter()
+            .map(|pattern| CachedKeyPattern {
+                pattern: pattern.pattern.clone(),
+                code_path: pattern.code_location.path.clone(),
+                ftl_path: pattern.ftl_path.clone(),
+                line: pattern.code_location.line,
+                column: pattern.code_location.column,
+            })
             .collect(),
     }
 }
@@ -445,12 +489,12 @@ mod tests {
         assert_eq!(
             cache_file_path(None),
             PathBuf::from(".ftl-extract-cache")
-                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("cache-dir"))),
             PathBuf::from("cache-dir")
-                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             cache_file_path(Some(Path::new("custom.bin"))),
@@ -473,7 +517,7 @@ mod tests {
         let key = fluent_key();
         keys.insert(key.key.clone(), key);
 
-        let cached_file = keys_to_cached_file(123, 456, &keys);
+        let cached_file = keys_to_cached_file(123, 456, &keys, &[]);
         let mut cache = CacheFile {
             schema_version: CACHE_SCHEMA_VERSION,
             options: opts.clone(),
@@ -503,7 +547,7 @@ mod tests {
         let key = term_key();
         keys.insert(key.key.clone(), key);
 
-        let cached_file = keys_to_cached_file(1, 2, &keys);
+        let cached_file = keys_to_cached_file(1, 2, &keys, &[]);
         let loaded_keys = cached_file_to_keys(&cached_file);
 
         let loaded = loaded_keys.get("brand").unwrap();
@@ -553,9 +597,10 @@ mod tests {
         let mut keys_map = FastHashMap::default();
         let key = fluent_key();
         keys_map.insert(key.key.clone(), key);
-        cache
-            .files
-            .insert("app.py".to_string(), keys_to_cached_file(1, 2, &keys_map));
+        cache.files.insert(
+            "app.py".to_string(),
+            keys_to_cached_file(1, 2, &keys_map, &[]),
+        );
         save_cache(&path, &cache);
 
         assert_eq!(load_cache(&path, &none, false).files.len(), 1);
@@ -601,7 +646,7 @@ mod tests {
         let mut keys = FastHashMap::default();
         keys.insert(key.key.clone(), key);
 
-        let cached_file = keys_to_cached_file(1, 2, &keys);
+        let cached_file = keys_to_cached_file(1, 2, &keys, &[]);
         let loaded = cached_file_to_keys(&cached_file);
 
         assert_eq!(loaded["hello"].kwargs_unknown, expected);
@@ -610,6 +655,7 @@ mod tests {
             1,
             2,
             &FastHashMap::from_iter([("k".to_string(), fluent_key())]),
+            &[],
         );
         assert_eq!(cached_file_to_keys(&plain)["hello"].kwargs_unknown, None);
     }
@@ -643,7 +689,7 @@ mod tests {
 
         for (key, expected) in [(double_star_only, true), (explicit, false)] {
             let keys = FastHashMap::from_iter([(key.key.clone(), key)]);
-            let loaded = cached_file_to_keys(&keys_to_cached_file(1, 2, &keys));
+            let loaded = cached_file_to_keys(&keys_to_cached_file(1, 2, &keys, &[]));
             assert_eq!(loaded["hello"].kept_call_has_double_star(), expected);
         }
     }

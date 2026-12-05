@@ -7,7 +7,7 @@ use crate::ftl::code_extractor::{
     sort_fluent_keys_by_path,
 };
 use crate::ftl::consts::{CommentsKeyModes, LineEndings};
-use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic};
+use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic, KeyPattern};
 use crate::ftl::ftl_importer::{
     DuplicateKey, ImportResult, Originals, import_ftl_paths, locale_ftl_files,
 };
@@ -156,6 +156,7 @@ fn process_languages(
     let inputs = cache.map(|_| {
         locale_inputs(
             &in_code_fluent_keys,
+            &extraction.patterns,
             &config.comment_keys_mode,
             &config.line_endings,
         )
@@ -208,6 +209,7 @@ fn process_languages(
                 stored,
                 &originals,
                 &in_code_fluent_keys,
+                &extraction.patterns,
                 config,
                 &mut statistics,
             )?;
@@ -516,6 +518,7 @@ fn process_language(
     stored: ImportResult,
     originals: &Originals,
     in_code_fluent_keys: &FastHashMap<String, FluentKey>,
+    patterns: &[KeyPattern],
     config: &ExtractConfig,
     statistics: &mut ExtractionStatistics,
 ) -> Result<()> {
@@ -588,29 +591,49 @@ fn process_language(
     }
     replaced.extend(kwargs_mismatches);
 
-    // Stored keys the code never calls but which opted out of the stale check with
-    // `# ftl-extract: ignore stale` are treated as if the code used them: kept, and walked so
-    // that the messages they reference are kept too (the same roots `ftl check` uses). The
-    // marker is checked first: most messages have no comment, so most keys need no lookup.
-    let mut kept_by_marker: Vec<&String> = stored_fluent_keys
+    // Stored keys the code never names but which opted out of the stale check with
+    // `# ftl-extract: ignore stale`, or which an f-string key in the code may build, are treated
+    // as if the code used them: kept, and walked so that the messages they reference are kept
+    // too (the same roots `ftl check` uses). The marker and the patterns are checked first: most
+    // messages have no comment and most projects no f-string key, so most keys need no lookup.
+    let mut kept_unnamed: Vec<(&String, Option<&KeyPattern>)> = stored_fluent_keys
         .iter()
-        .filter(|(key, stored_key)| {
-            marker_ignores(stored_key, "stale") && !in_code_fluent_keys.contains_key(*key)
+        .filter_map(|(key, stored_key)| {
+            let by_marker = marker_ignores(stored_key, "stale");
+            let by_pattern = if by_marker {
+                None
+            } else {
+                patterns
+                    .iter()
+                    .find(|pattern| pattern.matches(key, &stored_key.path))
+            };
+            ((by_marker || by_pattern.is_some()) && !in_code_fluent_keys.contains_key(key))
+                .then_some((key, by_pattern))
         })
-        .map(|(key, _)| key)
         .collect();
-    kept_by_marker.sort();
-    for key in &kept_by_marker {
-        debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale");
+    kept_unnamed.sort_by_key(|(key, _)| *key);
+    for (key, pattern) in &kept_unnamed {
+        match pattern {
+            Some(pattern) => debug!(
+                target: "extractor::ftl",
+                "key \"{key}\" is kept: matches f-string key `{}` at {}",
+                pattern.pattern,
+                pattern.code_location
+            ),
+            None => debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale"),
+        }
         extract_kwargs_without(
-            &stored_fluent_keys[*key],
+            &stored_fluent_keys[key.as_str()],
             &stored_terms,
             &stored_fluent_keys,
             &replaced,
             &mut depend_keys,
         )?;
     }
-    let kept_by_marker: FastHashSet<String> = kept_by_marker.into_iter().cloned().collect();
+    let kept_unnamed: FastHashSet<String> = kept_unnamed
+        .into_iter()
+        .map(|(key, _)| key.clone())
+        .collect();
 
     // Replaced keys and obsolete keys (stored but neither in code nor needed) are moved out to
     // be commented.
@@ -618,7 +641,7 @@ fn process_language(
         if in_code_fluent_keys.contains_key(key) {
             !replaced.is_empty() && replaced.contains(key.as_str())
         } else {
-            !depend_keys.contains(key) && !kept_by_marker.contains(key)
+            !depend_keys.contains(key) && !kept_unnamed.contains(key)
         }
     }) {
         if !replaced.contains(key.as_str()) {
@@ -1208,7 +1231,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert_eq!(first_stats.ftl_keys_added["en"], 2);
         assert!(
             cache_path
-                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
 
@@ -1415,7 +1438,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert!(extract(cfg).is_err());
         assert!(
             cache_path
-                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
     }
@@ -2221,6 +2244,106 @@ i18n.get("nested", _path="pages/main.ftl")
     /// whose `_path` changed is gone before any message is walked, a key whose variables
     /// changed only after every key found in code has been walked, and before the messages
     /// kept by an `ignore stale` marker are.
+    /// A locale `en` with `status-ok` (which references `brand`) and `old` in `_default.ftl`, and
+    /// `status-other` in `pages/main.ftl`; returns the directory, the code and locales paths.
+    fn f_string_fixture(code: &str) -> (TempDir, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let en = locales_path.join("en");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(en.join("pages")).unwrap();
+        fs::write(code_path.join("app.py"), code).unwrap();
+        fs::write(
+            en.join(DEFAULT_FTL_FILENAME),
+            "hello = Hello\nstatus-ok = OK, { brand }\nbrand = Brand\nold = Old\n",
+        )
+        .unwrap();
+        fs::write(en.join("pages").join("main.ftl"), "status-other = Other\n").unwrap();
+        (temp, code_path, locales_path)
+    }
+
+    fn uncommented(content: &str, line: &str) -> bool {
+        content.lines().any(|candidate| candidate == line)
+    }
+
+    #[test]
+    fn test_extract_keeps_keys_an_f_string_may_build_in_its_file() {
+        let (_temp, code_path, locales_path) =
+            f_string_fixture("i18n.get(\"hello\")\ni18n.get(f\"status-{kind}\")\n");
+
+        let stats = extract(config(code_path, locales_path.clone())).unwrap();
+
+        // `status-ok` matches and keeps `brand`, which it references. `old` and `status-other`,
+        // which is in another file than the pattern's, are commented out; nothing is added.
+        assert_eq!(stats.ftl_keys_added["en"], 0);
+        assert_eq!(stats.ftl_keys_commented["en"], 2);
+        let en = locales_path.join("en");
+        let default = fs::read_to_string(en.join(DEFAULT_FTL_FILENAME)).unwrap();
+        assert!(
+            uncommented(&default, "status-ok = OK, { brand }"),
+            "{default}"
+        );
+        assert!(uncommented(&default, "brand = Brand"), "{default}");
+        assert!(default.contains("# old = Old"), "{default}");
+        let page = fs::read_to_string(en.join("pages").join("main.ftl")).unwrap();
+        assert!(page.contains("# status-other = Other"), "{page}");
+    }
+
+    #[test]
+    fn test_extract_with_cache_comments_out_keys_once_the_f_string_is_gone() {
+        let (temp, code_path, locales_path) =
+            f_string_fixture("i18n.get(\"hello\")\ni18n.get(f\"status-{kind}\")\n");
+        let cache_path = temp.path().join("cache");
+        let cached = || {
+            let mut cfg = config(code_path.clone(), locales_path.clone());
+            cfg.cache = true;
+            cfg.cache_path = Some(cache_path.clone());
+            cfg
+        };
+
+        // The second run changes nothing and records the locale; the third skips it.
+        extract(cached()).unwrap();
+        assert_eq!(extract(cached()).unwrap().ftl_keys_commented["en"], 0);
+        assert_eq!(extract(cached()).unwrap().ftl_keys_commented["en"], 0);
+
+        // Without the f-string the code asks for something else, so the locale is read again.
+        fs::write(code_path.join("app.py"), "i18n.get(\"hello\")\n").unwrap();
+        let stats = extract(cached()).unwrap();
+        assert_eq!(stats.ftl_keys_commented["en"], 2);
+        let default =
+            fs::read_to_string(locales_path.join("en").join(DEFAULT_FTL_FILENAME)).unwrap();
+        assert!(default.contains("# status-ok = OK, { brand }"), "{default}");
+    }
+
+    #[test]
+    fn test_extract_with_cache_keeps_keys_an_f_string_from_a_cached_file_may_build() {
+        let (temp, code_path, locales_path) =
+            f_string_fixture("i18n.get(f\"status-{kind}\", _path=\"pages/main.ftl\")\n");
+        let cache_path = temp.path().join("cache");
+        let cached = || {
+            let mut cfg = config(code_path.clone(), locales_path.clone());
+            cfg.cache = true;
+            cfg.cache_path = Some(cache_path.clone());
+            cfg
+        };
+        extract(cached()).unwrap();
+        extract(cached()).unwrap();
+
+        // `app.py` is unchanged, so its pattern comes from the cache.
+        let page_path = locales_path.join("en").join("pages").join("main.ftl");
+        let mut page = fs::read_to_string(&page_path).unwrap();
+        page.push_str("status-new = New\ngone = Gone\n");
+        fs::write(&page_path, page).unwrap();
+
+        let stats = extract(cached()).unwrap();
+        assert_eq!(stats.ftl_keys_commented["en"], 1);
+        let page = fs::read_to_string(&page_path).unwrap();
+        assert!(uncommented(&page, "status-other = Other"), "{page}");
+        assert!(uncommented(&page, "status-new = New"), "{page}");
+        assert!(page.contains("# gone = Gone"), "{page}");
+    }
+
     #[test]
     fn test_extract_resolves_references_to_replaced_keys_in_order() {
         let moved = extract_result(

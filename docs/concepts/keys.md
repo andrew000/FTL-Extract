@@ -19,12 +19,32 @@ An attribute chain is joined with `-`. Underscores are kept as they are, so `i18
 `profile_title`, not `profile-title`. Write the key with `i18n.get("profile-title")` if it contains a dash inside one
 segment.
 
-The key must be a plain string literal. These calls are skipped without a warning:
+## Keys built with f-strings
+
+An f-string passed to `i18n.get()` or to a call of an i18n name (`i18n(...)`, `L(...)`) is a pattern: its text, with
+a `*` for each placeholder.
+
+| Python                                  | Pattern        |
+|-----------------------------------------|----------------|
+| `i18n.get(f"status-{kind}")`            | `status-*`     |
+| `L(f"menu-{name}-title")`               | `menu-*-title` |
+| `i18n.get("menu-" f"{name}")`           | `menu-*`       |
+
+A message that matches the pattern counts as used, in the pattern's file only: `_default.ftl`, or the file given with
+`_path=`, as for a plain key. `ftl extract` keeps it and the messages it references, and `ftl check --check stale`
+does not report it. A pattern adds no message, so `missing` cannot check it, and the variables of the messages it
+matches are not compared with the call.
+
+The f-string must start with text: `f"{prefix}-title"` would match nearly every key and is skipped. An f-string
+without placeholders is a plain key. `ftl extract --verbose --no-cache` lists the messages a pattern keeps:
+``key "status-ok" is kept: matches f-string key `status-*` at app.py:3:1``.
+
+Other keys built at run time are skipped without a warning:
 
 ```python
-i18n.get(name)              # a variable
-i18n.get(f"status-{kind}")  # an f-string
-getattr(i18n, attr)()       # dynamic attribute
+i18n.get(name)               # a variable
+i18n.get("status-" + kind)   # `+`, `%` and `.format()`
+getattr(i18n, attr)()        # dynamic attribute
 ```
 
 Messages used only this way look unused, so `ftl extract` would comment them out. Mark them with

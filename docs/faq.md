@@ -39,10 +39,12 @@ The key lives in a different file than the code says. See
 `**kwargs` can pass any variable, so the extractor cannot know which ones the call provides. See
 [Calls with **kwargs](concepts/kwargs.md#calls-with-kwargs).
 
-## Why are keys built with f-strings reported as stale?
+## Why are keys built at run time reported as stale?
 
-The extractor only sees string literals. Mark such messages with `# ftl-extract: ignore stale`; see
-[Dynamic keys](concepts/ignore-markers.md#dynamic-keys).
+The extractor sees string literals and [f-strings](concepts/keys.md#keys-built-with-f-strings) that start with text.
+A key from a variable, `+`, `%` or `.format()` is not seen: mark its messages with `# ftl-extract: ignore stale`; see
+[Dynamic keys](concepts/ignore-markers.md#dynamic-keys). A message matching an f-string key is still reported when it
+is in another file than the one the call names.
 
 ## `ftl extract` refuses to run because of a Python syntax error
 

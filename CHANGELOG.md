@@ -22,6 +22,11 @@
 
 ### Added
 
+- Keys built with f-strings are patterns: `i18n.get(f"status-{kind}")` makes the messages `status-ok`,
+  `status-failed` and so on count as used, in the call's `.ftl` file, so `ftl extract` keeps them and
+  `ftl check --check stale` does not report them, without `# ftl-extract: ignore stale`. Each placeholder is a `*`;
+  an f-string must start with text. An f-string without placeholders, such as `i18n.get(f"hello")`, is now the plain
+  key `hello` instead of being skipped. The extraction cache format changes, so the first run reads every file again.
 - `ftl check --no-cache` scans the code without reading or writing the extraction cache, for a read-only checkout
   or a clean run. Without it, the code-aware checks keep using the cache as `ftl extract` does.
 - `ftl stats` shows how far each locale is translated: its messages, placeholders, messages missing against the

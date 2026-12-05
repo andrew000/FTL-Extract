@@ -296,8 +296,8 @@ fn shared_path(paths: &mut Vec<Arc<PathBuf>>, path: &Path) -> Arc<PathBuf> {
 }
 
 fn cached_key_to_fluent_key(cached: &CachedFluentKey, paths: &mut Vec<Arc<PathBuf>>) -> FluentKey {
-    // `code_message` sorts the kwargs, so an entry cached in call order by an older build
-    // yields the same message as a fresh parse.
+    // `code_message` builds the same message a fresh parse does; a cache written by another
+    // build is never read, since the file name carries the version and the schema.
     let mut fluent_key = FluentKey::new(
         shared_path(paths, &cached.code_path),
         cached.key.clone(),

@@ -6,7 +6,7 @@ use extractor::ftl::consts::{
 };
 use extractor::ftl::ftl_extractor::{ExtractConfig, extract};
 use extractor::ftl::utils::FastHashSet;
-use gen_fixtures::{setup_large_fixtures, setup_project_fixtures};
+use gen_fixtures::{setup_large_fixtures, setup_project_fixtures, setup_sparse_project_fixtures};
 use mimalloc::MiMalloc;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -19,10 +19,15 @@ const LANGS_1: &[&str] = &["en"];
 const LANGS_5: &[&str] = &["en", "uk", "pl", "de", "fr"];
 const LANGS_10: &[&str] = &["en", "uk", "pl", "de", "fr", "es", "it", "pt", "ja", "zh"];
 
-fn make_config(code_path: PathBuf, locales_path: PathBuf, languages: &[&str]) -> ExtractConfig {
+/// `extra_i18n_keys` are added to the default keys.
+fn make_config(
+    code_path: PathBuf,
+    locales_path: PathBuf,
+    languages: &[&str],
+    extra_i18n_keys: &[&str],
+) -> ExtractConfig {
     let mut i18n_keys = DEFAULT_I18N_KEYS.clone();
-    i18n_keys.insert("self".to_string());
-    i18n_keys.insert("cls".to_string());
+    i18n_keys.extend(extra_i18n_keys.iter().map(|key| key.to_string()));
 
     ExtractConfig {
         code_path,
@@ -54,12 +59,23 @@ fn make_config(code_path: PathBuf, locales_path: PathBuf, languages: &[&str]) ->
 /// measurement. One untimed `extract` warms the OS file cache before Criterion
 /// starts its own warm-up.
 fn bench_extract(c: &mut Criterion, name: &str, languages: &[&str], setup: impl FnOnce(&Path)) {
+    bench_extract_with_keys(c, name, languages, &["self", "cls"], setup);
+}
+
+fn bench_extract_with_keys(
+    c: &mut Criterion,
+    name: &str,
+    languages: &[&str],
+    extra_i18n_keys: &[&str],
+    setup: impl FnOnce(&Path),
+) {
     let tmp = TempDir::new().unwrap();
     setup(tmp.path());
     let config = make_config(
         tmp.path().join("code"),
         tmp.path().join("locales"),
         languages,
+        extra_i18n_keys,
     );
     let stats = extract(config.clone()).unwrap();
     // The fixtures already hold every key, so the bench measures the steady-state path.
@@ -108,6 +124,14 @@ fn bench_project_100files_5langs(c: &mut Criterion) {
     });
 }
 
+/// Most modules have no i18n call: 20 keyed modules (20 keys each) and 400 ordinary ones
+/// that use `List`, `Literal` and `LOG`, with the default keys only, in 5 languages.
+fn bench_sparse_project_420files_5langs(c: &mut Criterion) {
+    bench_extract_with_keys(c, "sparse_project_420files_5langs", LANGS_5, &[], |dir| {
+        setup_sparse_project_fixtures(dir, 20, 400, 20, LANGS_5)
+    });
+}
+
 criterion_group!(
     benches,
     bench_500keys_1lang,
@@ -115,5 +139,6 @@ criterion_group!(
     bench_500keys_10langs,
     bench_2000keys_10langs,
     bench_project_100files_5langs,
+    bench_sparse_project_420files_5langs,
 );
 criterion_main!(benches);

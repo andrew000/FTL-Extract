@@ -142,6 +142,25 @@ fn read_error(file: &Path, err: &std::io::Error) -> ExtractionDiagnostic {
     )
 }
 
+/// Whether `content` may hold a call the matcher extracts, checked before the file is parsed.
+///
+/// Every such call names one of `i18n_keys` as a whole identifier: `L(...)`, `i18n.key(...)`,
+/// or, after a prefix, `self.i18n.key(...)`. A prefix alone is never enough, so prefixes are
+/// not searched. A key counts only where it is not part of a longer ASCII identifier, so the
+/// default key `L` no longer sends every file with `List` or `LOG` to the parser. A non-ASCII
+/// neighbour counts as a boundary: the file is parsed rather than risk skipping a call.
+fn may_call_i18n_key(content: &[u8], i18n_keys: &FastHashSet<String>) -> bool {
+    let is_identifier_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    i18n_keys.iter().any(|key| {
+        memmem::find_iter(content, key.as_bytes()).any(|start| {
+            let end = start + key.len();
+            let starts_word = start == 0 || !is_identifier_byte(content[start - 1]);
+            let ends_word = end == content.len() || !is_identifier_byte(content[end]);
+            starts_word && ends_word
+        })
+    })
+}
+
 fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedFile {
     if file_size == 0 {
         return (FastHashMap::default(), Vec::new());
@@ -154,14 +173,7 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
         Err(err) => return (FastHashMap::default(), vec![read_error(file, &err)]),
     };
 
-    // Quick check: does the file contain any of the i18n keys or prefixes?
-    let has_key = options
-        .i18n_keys
-        .iter()
-        .chain(options.i18n_keys_prefix.iter())
-        .any(|key| memmem::find(&content, key.as_bytes()).is_some());
-
-    if !has_key {
+    if !may_call_i18n_key(&content, options.i18n_keys) {
         return (FastHashMap::default(), Vec::new());
     }
 
@@ -602,6 +614,87 @@ class Mock:
             ignore_attributes: &EMPTY,
             ignore_kwargs: &EMPTY,
             default_ftl_file: &DEFAULT_FTL,
+        }
+    }
+
+    /// Keys the matcher finds in `code` when the file is parsed without the pre-check.
+    fn matched_keys(
+        code: &str,
+        i18n_keys: &FastHashSet<String>,
+        prefixes: &FastHashSet<String>,
+    ) -> Vec<String> {
+        use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
+        let module = ruff_python_parser::parse_module(code).expect("snippet parses");
+        let mut matcher = crate::ftl::matcher::I18nMatcher::new(
+            PathBuf::from("app.py"),
+            code,
+            PathBuf::from("_default.ftl"),
+            i18n_keys,
+            prefixes,
+            &EMPTY,
+            &EMPTY,
+        );
+        matcher.visit_body(module.suite());
+        let mut keys = matcher.fluent_keys.into_keys().collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The pre-check never skips a file the matcher would find a key in, wherever Python
+    /// allows whitespace, line breaks or comments around the key; and it does skip files
+    /// where the key is only part of a longer identifier.
+    #[test]
+    fn test_may_call_i18n_key_agrees_with_the_matcher() {
+        let i18n_keys: FastHashSet<String> = ["i18n", "L", "LazyProxy"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let prefixes: FastHashSet<String> = ["self"].into_iter().map(String::from).collect();
+
+        let calling = [
+            "L(\"hello\")",
+            "x = L (\"hello\")",
+            "x = L\\\n(\"hello\")",
+            "x = (L\n    (\"hello\"))",
+            "x = (L  # a comment\n    (\"hello\"))",
+            "i18n.hello()",
+            "x = (i18n\n    .hello\n    .world())",
+            "x = (i18n  # a comment\n    .hello())",
+            "class A:\n    def f(self):\n        return self.i18n.hello()",
+            "print([L(\"a\")], {1: LazyProxy(\"b\")})",
+            "x=L(\"a\")",
+            "ї=L(\"a\")",
+            "i18n.get(\"hello\")",
+            "L.get(\"hello\")",
+        ];
+        for code in calling {
+            assert!(
+                !matched_keys(code, &i18n_keys, &prefixes).is_empty(),
+                "the matcher finds a key in {code:?}"
+            );
+            assert!(
+                super::may_call_i18n_key(code.as_bytes(), &i18n_keys),
+                "the pre-check keeps {code:?}"
+            );
+        }
+
+        let not_calling = [
+            "from typing import List, Literal\nLOG = 1\nx: List[int] = []",
+            "xL(\"a\")",
+            "L_(\"a\")",
+            "my_i18n.get(\"a\")",
+            "i18n_ctx.get(\"a\")",
+            "Lazy(\"a\")",
+        ];
+        for code in not_calling {
+            assert!(
+                matched_keys(code, &i18n_keys, &prefixes).is_empty(),
+                "the matcher finds nothing in {code:?}"
+            );
+            assert!(
+                !super::may_call_i18n_key(code.as_bytes(), &i18n_keys),
+                "the pre-check skips {code:?}"
+            );
         }
     }
 

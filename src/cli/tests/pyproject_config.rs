@@ -160,17 +160,13 @@ fn extract_caches_next_to_pyproject_by_default() {
 }
 
 #[test]
-fn extract_cache_can_be_turned_off() {
+fn extract_cache_is_turned_off_only_by_the_no_cache_flag() {
     let (output, cached) = extract_cache_run("", &["--no-cache"]);
     assert_success(&output);
     assert!(!cached);
 
+    // The removed `cache` key is ignored like any unknown key.
     let (output, cached) = extract_cache_run("cache = false", &[]);
-    assert_success(&output);
-    assert!(!cached);
-
-    // `--clear-cache` needs the cache, so it turns `cache = false` back on for the run.
-    let (output, cached) = extract_cache_run("cache = false", &["--clear-cache"]);
     assert_success(&output);
     assert!(cached);
 }

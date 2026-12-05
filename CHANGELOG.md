@@ -4,10 +4,11 @@
 
 ### Breaking changes
 
-- `ftl extract --cache` is gone: the cache is on by default, so the flag did nothing unless it overrode
-  `cache = false` in `pyproject.toml`. It now fails with clap's `unexpected argument` error. `--no-cache`,
-  `--cache-path` and `--clear-cache` stay; they, like the `cache-path` and `clear-cache = true` keys, still turn
-  the cache on over `cache = false`.
+- `ftl extract --cache` is gone: the cache is always on. The flag now fails with clap's `unexpected argument`
+  error. `--no-cache`, `--cache-path` and `--clear-cache` stay.
+- The `cache` key under `[tool.ftl-extract.extract]` is gone. `ftl extract --no-cache` is the only way to turn the
+  cache off; `ftl check` always uses it. A leftover `cache = false` is ignored like any other unknown key, so the
+  cache is used and `.ftl-extract-cache/` appears next to `pyproject.toml`. `cache-path` and `clear-cache` stay.
 - The legacy ignore marker spellings are gone: `# ftl-extract: ignore-untranslated` and a comment line that is just
   `ignore` no longer opt a message out of `ftl check --check untranslated`, so such messages are reported as
   untranslated (a warning by default, which fails a run with `fail-on = ["warn"]`). Write
@@ -19,9 +20,8 @@
 
 ### Behavior changes
 
-- The cache is on by default for `ftl extract` and the code-aware `ftl check` checks. Turn it off with `--no-cache`
-  or `cache = false` in `pyproject.toml`; a cache path or clearing the cache, on the command line or in
-  `pyproject.toml`, turns it back on over `cache = false`.
+- The cache is always on for `ftl extract` and the code-aware `ftl check` checks. Turn it off for an `ftl extract`
+  run with `--no-cache`.
 - Without `cache-path`, the cache goes to `.ftl-extract-cache/` next to `pyproject.toml` instead of the current
   directory, so running `ftl` from a subdirectory reuses it. Without `pyproject.toml` it stays in the current
   directory. The directory gets a `.gitignore` that ignores everything in it.

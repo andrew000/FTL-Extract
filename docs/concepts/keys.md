@@ -35,8 +35,12 @@ a `*` for each placeholder.
 
 A message that matches the pattern counts as used, in the pattern's file only: `_default.ftl`, or the file given with
 `_path=`, as for a plain key. `ftl extract` keeps it and the messages it references, and `ftl check --check stale`
-does not report it. A pattern adds no message, so `missing` cannot check it, and the variables of the messages it
-matches are not compared with the call.
+does not report it. A pattern adds no message, and the variables of the messages it matches are not compared with
+the call. When a locale has no message the pattern matches in its file, `ftl check --check missing` warns:
+
+```
+warn[missing]: f-string key `status-*` matches no message in locale `uk`
+```
 
 The f-string must start with text: `f"{prefix}-title"` would match nearly every key and is skipped. An f-string
 without placeholders is a plain key. `ftl extract --verbose --no-cache` lists the messages a pattern keeps:

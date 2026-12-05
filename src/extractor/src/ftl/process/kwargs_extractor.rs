@@ -22,8 +22,27 @@ pub(crate) fn extract_kwargs(
     all_fluent_keys: &FastHashMap<String, FluentKey>,
     depend_keys: &mut FastHashSet<String>,
 ) -> Result<FastHashSet<String>> {
+    extract_kwargs_without(
+        key,
+        terms,
+        all_fluent_keys,
+        &FastHashSet::default(),
+        depend_keys,
+    )
+}
+
+/// [`extract_kwargs`] as if the messages named in `removed` were not in `all_fluent_keys`: a
+/// reference to one of them is an unknown reference.
+pub(crate) fn extract_kwargs_without(
+    key: &FluentKey,
+    terms: &FastHashMap<String, FluentKey>,
+    all_fluent_keys: &FastHashMap<String, FluentKey>,
+    removed: &FastHashSet<&str>,
+    depend_keys: &mut FastHashSet<String>,
+) -> Result<FastHashSet<String>> {
     let entries = StoredEntries {
         messages: all_fluent_keys,
+        removed,
         terms,
     };
 
@@ -96,11 +115,16 @@ pub(crate) fn simple_message_variables(key: &FluentKey) -> Option<SmallVec<&str,
 /// The stored keys of one locale, seen as a lookup for the collector.
 struct StoredEntries<'a> {
     messages: &'a FastHashMap<String, FluentKey>,
+    /// Messages to treat as absent although `messages` still holds them.
+    removed: &'a FastHashSet<&'a str>,
     terms: &'a FastHashMap<String, FluentKey>,
 }
 
 impl FluentEntries for StoredEntries<'_> {
     fn message(&self, id: &str) -> Option<&Message<String>> {
+        if !self.removed.is_empty() && self.removed.contains(id) {
+            return None;
+        }
         let FluentEntry::Message(message) = self.messages.get(id)?.entry.as_ref() else {
             return None;
         };
@@ -564,6 +588,7 @@ mod tests {
         let terms = keyed(vec![message("hello", vec![])]);
         let entries = StoredEntries {
             messages: &messages,
+            removed: &FastHashSet::default(),
             terms: &terms,
         };
 

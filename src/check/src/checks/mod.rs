@@ -1,4 +1,5 @@
 mod kwargs;
+mod locales;
 mod missing;
 mod references;
 mod stale;
@@ -7,6 +8,9 @@ mod untranslated;
 
 pub use kwargs::check_kwargs;
 pub use kwargs::check_kwargs_with_cache;
+pub use locales::{
+    check_duplicates_with_cache, check_parity_with_cache, check_variables_with_cache,
+};
 pub use missing::check_missing;
 pub use missing::check_missing_with_cache;
 pub use references::check_references;

@@ -28,6 +28,8 @@ brand = brand
 | `stale`        | Not reported as unused.                           | Kept instead of being commented out.               |
 | `untranslated` | Not reported when equal to its key.               | —                                                  |
 | `kwargs`       | Left out of the `kwargs` check.                   | Kept when its variables differ from the code.      |
+| `parity`       | Not compared with the reference locale.           | —                                                  |
+| `variables`    | Left out of the `variables` check.                | —                                                  |
 | `all`          | All of the above.                                 | All of the above.                                  |
 
 A bare `# ftl-extract: ignore` means `all`. Each command acts on the names it knows and skips the rest.

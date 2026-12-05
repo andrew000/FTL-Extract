@@ -15,7 +15,7 @@ use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
 use crate::ftl::process::kwargs_extractor::{extract_kwargs_without, simple_message_variables};
 use crate::ftl::process::serializer::generate_ftl;
-use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet};
+use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet, FtlFileDiff};
 use anyhow::{Result, bail};
 use common::write_atomically;
 use log::{debug, error, info, warn};
@@ -41,6 +41,9 @@ pub struct ExtractConfig {
     pub comment_keys_mode: CommentsKeyModes,
     pub line_endings: LineEndings,
     pub dry_run: bool,
+    /// Keep the old and new content of every `.ftl` file that changes, or with `dry_run`
+    /// would change, in [`ExtractionStatistics::ftl_diffs`].
+    pub diff: bool,
     pub cache: bool,
     pub cache_path: Option<PathBuf>,
     pub clear_cache: bool,
@@ -726,13 +729,9 @@ fn write_results(
                 std::mem::forget(keys);
             }
 
-            let changed = match write(
-                &full_path,
-                ftl_content,
-                &config.line_endings,
-                originals.get(path.as_ref()),
-                config.dry_run,
-            ) {
+            let ftl_content = normalize_line_endings(ftl_content, &config.line_endings);
+            let original = originals.get(path.as_ref());
+            let changed = match write(&full_path, &ftl_content, original, config.dry_run) {
                 Ok(changed) => changed,
                 Err(err) => return Err(format!("{}: {err}", full_path.display())),
             };
@@ -749,14 +748,22 @@ fn write_results(
             }
 
             stored_keys_count.fetch_add(messages, std::sync::atomic::Ordering::Relaxed);
-            Ok(changed.then_some(full_path))
+            let diff = (changed && config.diff).then(|| FtlFileDiff {
+                path: full_path.clone(),
+                old: original.cloned(),
+                new: ftl_content,
+            });
+            Ok(changed.then_some((full_path, diff)))
         })
         .collect::<Vec<_>>();
 
     let mut write_errors = Vec::new();
     for outcome in outcomes {
         match outcome {
-            Ok(Some(changed)) => statistics.ftl_files_changed.push(changed),
+            Ok(Some((changed, diff))) => {
+                statistics.ftl_files_changed.push(changed);
+                statistics.ftl_diffs.extend(diff);
+            }
             Ok(None) => {}
             Err(err) => write_errors.push(err),
         }
@@ -837,17 +844,15 @@ fn convert_line_endings(s: &str, ending: &str, lone_cr_is_ending: bool) -> Strin
 /// whether the content differs; with `dry_run` nothing is written either way.
 fn write(
     path: &Path,
-    ftl: String,
-    line_endings: &LineEndings,
+    ftl: &str,
     original: Option<&String>,
     dry_run: bool,
 ) -> std::io::Result<bool> {
-    let ftl_with_line_endings = normalize_line_endings(ftl, line_endings);
-    if original.is_some_and(|original| *original == ftl_with_line_endings) {
+    if original.is_some_and(|original| original == ftl) {
         return Ok(false);
     }
     if !dry_run {
-        write_atomically(path, ftl_with_line_endings.as_bytes())?;
+        write_atomically(path, ftl.as_bytes())?;
     }
     Ok(true)
 }
@@ -877,6 +882,7 @@ mod tests {
             comment_keys_mode: CommentsKeyModes::Comment,
             line_endings: LineEndings::Default,
             dry_run: false,
+            diff: false,
             cache: false,
             cache_path: None,
             clear_cache: false,
@@ -921,39 +927,18 @@ mod tests {
 
         // The content the import read matches: nothing is opened or written, so a file that
         // is not even there stays absent.
-        let changed = write(
-            &path,
-            "hello = Hello\n".to_string(),
-            &LineEndings::CRLF,
-            Some(&content),
-            false,
-        )
-        .unwrap();
+        let changed = write(&path, &content, Some(&content), false).unwrap();
         assert!(!changed);
         assert!(!path.exists());
 
         // A different original content is a change, but a dry run still writes nothing.
         let old = "hello = Old\r\n".to_string();
-        let changed = write(
-            &path,
-            "hello = Hello\n".to_string(),
-            &LineEndings::CRLF,
-            Some(&old),
-            true,
-        )
-        .unwrap();
+        let changed = write(&path, &content, Some(&old), true).unwrap();
         assert!(changed);
         assert!(!path.exists());
 
         // Without the dry run the file is written.
-        let changed = write(
-            &path,
-            "hello = Hello\n".to_string(),
-            &LineEndings::CRLF,
-            Some(&old),
-            false,
-        )
-        .unwrap();
+        let changed = write(&path, &content, Some(&old), false).unwrap();
         assert!(changed);
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
     }
@@ -980,6 +965,23 @@ mod tests {
         // `_default.ftl` already matches; `menu.ftl` would be created, but is not.
         assert_eq!(stats.ftl_files_changed, [locale_path.join("menu.ftl")]);
         assert!(!locale_path.join("menu.ftl").exists());
+        // Diffs are kept only when asked for.
+        assert!(stats.ftl_diffs.is_empty());
+
+        cfg.diff = true;
+        let stats = extract(cfg.clone()).unwrap();
+        assert_eq!(stats.ftl_diffs.len(), 1);
+        let diff = &stats.ftl_diffs[0];
+        assert_eq!(diff.path, locale_path.join("menu.ftl"));
+        assert_eq!(diff.old, None);
+        assert_eq!(
+            diff.unified_diff("locales/en/menu.ftl"),
+            format!(
+                "--- /dev/null\n+++ b/locales/en/menu.ftl\n@@ -0,0 +1 @@\n+{}",
+                diff.new
+            )
+        );
+        cfg.diff = false;
 
         cfg.dry_run = false;
         let stats = extract(cfg.clone()).unwrap();

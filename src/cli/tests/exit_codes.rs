@@ -267,3 +267,110 @@ fn code_aware_check_rejects_an_unknown_locale() {
     );
     assert_exit(&output, 2, "Locale `xx` does not exist");
 }
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn parity_and_variables_need_a_reference_locale_when_named() {
+    for check in ["parity", "variables"] {
+        let output = run_with_config(
+            &format!(
+                "[tool.ftl-extract.check]\nlocales-path = \"locales\"\nchecks = [\"{check}\"]\n"
+            ),
+            &["check"],
+        );
+        assert_exit(&output, 2, "needs a reference locale");
+    }
+
+    // Under `all` they are skipped instead.
+    let output = run_with_config(
+        "[tool.ftl-extract.check]\nlocales-path = \"locales\"\ncode-path = \"code\"\n",
+        &["check"],
+    );
+    assert_exit(&output, 0, "Done in");
+    assert!(!stdout(&output).contains("parity"), "{}", stdout(&output));
+
+    let output = run_with_config(
+        "[tool.ftl-extract.check]\nlocales-path = \"locales\"\nchecks = [\"parity\"]\n",
+        &["check", "--reference-locale", "xx"],
+    );
+    assert_exit(&output, 2, "Locale `xx` does not exist");
+
+    // A first extract language without a directory is no reference: `all` still passes.
+    let output = run_with_config(
+        "[tool.ftl-extract.extract]\nlanguages = [\"xx\", \"en\"]\n\
+         [tool.ftl-extract.check]\nlocales-path = \"locales\"\ncode-path = \"code\"\n",
+        &["check"],
+    );
+    assert_exit(&output, 0, "Done in");
+}
+
+#[test]
+fn check_compares_locales_with_the_first_extract_language() {
+    let temp = TempDir::new().unwrap();
+    write(
+        &temp.path().join("locales/en/_default.ftl"),
+        "hello = Hello, { $name }\nbye = Bye\n",
+    );
+    write(
+        &temp.path().join("locales/uk/_default.ftl"),
+        "hello = Привіт\nhello = Дубль\n",
+    );
+    write(
+        &temp.path().join("pyproject.toml"),
+        "[tool.ftl-extract.extract]\nlanguages = [\"en\", \"uk\"]\n\
+         [tool.ftl-extract.check]\nlocales-path = \"locales\"\n\
+         checks = [\"duplicates\", \"parity\", \"variables\"]\n",
+    );
+
+    let output = ftl(temp.path())
+        .args(["check", "--output-format", "github"])
+        .output()
+        .unwrap();
+
+    let stdout = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout.contains(
+            "::error file=locales/uk/_default.ftl,line=2,title=ftl check%3A duplicates::"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "::warning file=locales/uk/_default.ftl,title=ftl check%3A parity::key `bye`"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("title=ftl check%3A variables::key `hello`"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("FTL check: 1 errors, 2 warnings\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn extract_diff_prints_a_unified_diff_to_stdout() {
+    let config = "[tool.ftl-extract.extract]\ncode-path = \"code\"\nlocales-path = \"locales\"\n";
+
+    let output = run_with_config(
+        config,
+        &["extract", "--dry-run", "--diff", "-l", "en", "-l", "uk"],
+    );
+
+    assert_exit(&output, 1, "Dry run: 1 .ftl file(s) would change");
+    assert_eq!(
+        stdout(&output),
+        "--- /dev/null\n+++ b/locales/uk/_default.ftl\n@@ -0,0 +1 @@\n+hello = hello\n"
+    );
+
+    // Without changes there is nothing to print.
+    let output = run_with_config(config, &["extract", "--dry-run", "--diff"]);
+    assert_exit(&output, 0, "FTL files changed: 0");
+    assert_eq!(stdout(&output), "");
+}

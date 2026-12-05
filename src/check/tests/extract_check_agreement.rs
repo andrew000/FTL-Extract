@@ -4,7 +4,7 @@
 //! Fixtures are written in the serializer's canonical form (no blank lines between entries) so
 //! that an unchanged catalogue is byte-for-byte unchanged after `extract`.
 
-use check::{CheckKwargsConfig, check_kwargs};
+use check::{CheckKwargsConfig, CheckLocaleCache, check_duplicates_with_cache, check_kwargs};
 use extractor::ftl::consts::{
     CommentsKeyModes, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME, DEFAULT_I18N_KEYS,
     DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
@@ -174,6 +174,7 @@ fn extract_config(temp: &TempDir) -> ExtractConfig {
         comment_keys_mode: CommentsKeyModes::Comment,
         line_endings: LineEndings::LF,
         dry_run: false,
+        diff: false,
         cache: false,
         cache_path: None,
         clear_cache: false,
@@ -275,4 +276,36 @@ fn extract_and_check_both_flag_a_real_mismatch() {
             case.fixture.name
         );
     }
+}
+
+/// `extract` refuses a locale with a key defined twice, and the `duplicates` check reports the
+/// same keys: a message twice across files, and a term twice in one file. A message and a term
+/// of the same name do not clash in either.
+#[test]
+fn extract_refuses_exactly_what_the_duplicates_check_reports() {
+    let temp = write_fixture(&Fixture {
+        name: "duplicates",
+        code: "i18n.hello()\ni18n.brand()\n",
+        ftl: "hello = Hello\nbrand = Brand\n-brand = Acme\n-brand = Again\n",
+    });
+    fs::write(temp.path().join("locales/en/other.ftl"), "hello = Again\n").unwrap();
+
+    let error = extract(extract_config(&temp)).unwrap_err().to_string();
+    let cache = CheckLocaleCache::load(&temp.path().join("locales"), &[], &[]).unwrap();
+    let reported = check_duplicates_with_cache(&cache)
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| diagnostic.key.unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(reported, ["-brand", "hello"]);
+    assert!(
+        error.contains("Fluent key -brand is defined more than once"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Fluent key hello is defined more than once"),
+        "{error}"
+    );
+    assert!(!error.contains("Fluent key brand "), "{error}");
 }

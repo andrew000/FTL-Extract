@@ -103,12 +103,15 @@ write.
 | `languages`     | list of strings              | all locales    | `-l`, `--language`   |
 | `checks`        | list of check names          | `["all"]`      | `--check`            |
 | `suggest-from`  | list of strings              | `[]`           | `--suggest-from`     |
+| `reference-locale` | string                    | 1st of `extract` `languages` | `--reference-locale` |
 | `fail-on`       | list of `"error"`, `"warn"`  | `["error"]`    | `--fail-on`          |
 | `severity`      | table of check = severity    | see below      | `--severity`         |
+| `output-format` | `"terminal"`, `"json"`, `"github"` | `"terminal"` | `--output-format` |
 | `report-path`   | path                         | none           | `--report-path`      |
 | `report-format` | `"json"`, `"terminal"`       | `"json"`       | `--report-format`    |
 
-Check names: `all`, `syntax`, `references`, `missing`, `stale`, `kwargs`, `untranslated`. The default severities are
+Check names: `all`, `syntax`, `duplicates`, `references`, `untranslated`, `parity`, `variables`, `missing`, `stale`,
+`kwargs`. The default severities are
 listed under [Severities](commands/check.md#severities).
 
 ```toml

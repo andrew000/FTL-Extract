@@ -30,12 +30,15 @@ Summary:
 - Errors: 2
 - Warnings: 0
 - Checks:
+  - duplicates: passed
   - kwargs: failed (1 errors, 0 warnings)
   - missing: failed (1 errors, 0 warnings)
+  - parity: passed
   - references: passed
   - stale: passed
   - syntax: passed
   - untranslated: passed
+  - variables: passed
 ```
 
 The options can come from [`[tool.ftl-extract.check]`](../configuration.md#toolftl-extractcheck). The way Python
@@ -47,15 +50,20 @@ finds exactly the keys `ftl extract` finds.
 | Check          | Needs `--code-path` | Reports                                                                 |
 |----------------|:-------------------:|-------------------------------------------------------------------------|
 | `syntax`       |                     | `.ftl` files that do not parse, with line and column.                   |
+| `duplicates`   |                     | Messages or terms defined more than once in one locale, in one file or in several. Fluent keeps only one definition, and `ftl extract` refuses to run. |
 | `references`   |                     | `{ message }` or `{ -term }` references to entries that do not exist.   |
 | `untranslated` |                     | Messages that are still the placeholder `ftl extract` writes: the key alone (`button-help = button-help`) or the key followed only by variables (`welcome = welcome{ $name }`). |
 | `missing`      | yes                 | Keys used in code that the locale does not provide.                     |
 | `stale`        | yes                 | Messages in the locale that code no longer uses.                        |
 | `kwargs`       | yes                 | Messages whose variables differ from the keyword arguments in code.     |
+| `parity`       |                     | Messages and `.ftl` files that a locale has and the [reference locale](#reference-locale) does not, or the other way round. |
+| `variables`    |                     | Messages whose variables differ from the same message in the reference locale. |
 | `extraction`   | yes                 | Python files that cannot be read or parsed. Reported by the three checks above, since their results are incomplete while such files exist. |
 
 `--check all`, or no `--check` at all, runs every check, so it needs a code path too; without one the command exits
 with `2`. To check only the locale files, list the checks: `--check syntax --check references --check untranslated`.
+Under `all`, `parity` and `variables` are skipped when there is no reference locale; named with `--check`, they exit
+with `2` instead.
 The `syntax` check runs first: if it finds errors, the other checks are skipped, because broken files cannot be
 analyzed.
 
@@ -65,6 +73,29 @@ the `kwargs` check, because its variables cannot be known; see [Variables and kw
 Keys are compared together with the file they belong to. A key that lives in a different file than the code expects is
 reported twice, as `missing` and as `stale`; see [File layout](../concepts/file-layout.md#keys-are-matched-per-file).
 
+## Reference locale
+
+`parity` and `variables` compare every checked locale with one reference locale, usually the language the code is
+written in. It is `--reference-locale`, or `reference-locale` in `[tool.ftl-extract.check]`, or else the first of
+`languages` in `[tool.ftl-extract.extract]` when that locale has a directory. The reference locale is loaded even when `-l` leaves it out.
+
+Messages are compared together with the file they live in, as in [`missing`](#checks). A file that a locale lacks as a
+whole is reported once, not once per message.
+
+```
+warn[parity]: key `bye` exists in reference locale `en` but is missing in locale `uk`
+  file: uk/_default.ftl
+
+warn[variables]: key `hello` in locale `uk` has other variables than in reference locale `en`
+  file: uk/_default.ftl:1
+  missing variables: name
+```
+
+`variables` counts the variables of the message's attributes and of the messages and terms it references, so a
+translation may move a variable into a term. Messages only one of the two locales has are left to `parity`. Both
+checks are warnings by default: Fluent can fall back to another locale, so a gap is not a crash. Opt a message out with
+[`# ftl-extract: ignore parity`](../concepts/ignore-markers.md) or `ignore variables`.
+
 ## Severities
 
 Every diagnostic is an `error` or a `warn`. Errors mean the application is broken or will break at runtime; warnings
@@ -73,12 +104,15 @@ mean the catalogue is untidy.
 | Check          | Default | Why                                                               |
 |----------------|---------|-------------------------------------------------------------------|
 | `syntax`       | `error` | The `.ftl` file cannot be loaded.                                 |
+| `duplicates`   | `error` | Fluent keeps only one of the definitions.                         |
 | `references`   | `error` | A message references something that does not exist.               |
 | `missing`      | `error` | Code uses a key the locale does not provide.                      |
 | `kwargs`       | `error` | Code passes different variables than the message expects.        |
 | `extraction`   | `error` | A Python file could not be analyzed, so other results are incomplete. |
 | `stale`        | `warn`  | The locale contains a key code no longer uses.                    |
 | `untranslated` | `warn`  | A message still equals its key.                                   |
+| `parity`       | `warn`  | A locale lacks a message or file of the reference locale, or has one it does not. |
+| `variables`    | `warn`  | A translation uses other variables than the reference locale.     |
 
 Change a severity with `--severity`, which can be repeated:
 
@@ -105,9 +139,25 @@ Command-line overrides take precedence. Syntax errors stop the remaining checks 
 | `warn`                    | errors and warnings.                           |
 | `fail-on = []` in pyproject | never: report only.                          |
 
+## Output
+
+`--output-format` decides what is printed: `terminal` (the default), `json` (the report below) or `github`. With
+`github`, every problem becomes a [GitHub Actions annotation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#setting-an-error-message),
+so it shows up on the line it points to in the pull request:
+
+```
+::error file=app/locales/uk/_default.ftl,line=4,title=ftl check%3A duplicates::key `hello` is defined more than once in locale `uk`: uk/_default.ftl:1, uk/_default.ftl:4
+::warning file=app/locales/uk/_default.ftl,line=3,title=ftl check%3A parity::key `only-uk` exists in locale `uk` but not in reference locale `en`
+FTL check: 1 errors, 1 warnings
+```
+
+Errors become `::error`, warnings `::warning`. The file is the `.ftl` location when it has a line and the code
+location otherwise, relative to the working directory, so run `ftl check` from the repository root. See
+[CI integration](../ci.md#github-actions).
+
 ## Reports
 
-The result is always printed to the terminal. To also save it, pass `--report-path`:
+The result is always printed as `--output-format` says. To also save it, pass `--report-path`:
 
 ```shell
 ftl check app/locales --code-path app --report-path reports/ftl-check
@@ -144,7 +194,8 @@ path. The JSON report has this shape:
 ```
 
 `ftl_location` paths are relative to `LOCALES_PATH`. Fields that do not apply to a diagnostic are `null` or empty
-lists. `suggestions` holds translations found in the `--suggest-from` locales.
+lists. `suggestions` holds translations found in the `--suggest-from` locales. For `variables`, `missing_kwargs` are
+the variables the reference locale has and this one lacks, and `unused_kwargs` the ones only this locale has.
 
 ## Options
 
@@ -153,10 +204,14 @@ lists. `suggestions` holds translations found in the `--suggest-from` locales.
     `[tool.ftl-extract.extract]`.
 
 `--check <CHECK>`
-:   A check to run: `all`, `syntax`, `references`, `untranslated`, `missing`, `stale`, `kwargs`. Repeatable.
+:   A check to run: `all`, `syntax`, `duplicates`, `references`, `untranslated`, `parity`, `variables`, `missing`,
+    `stale`, `kwargs`. Repeatable.
 
 `-l`, `--language <CODE>`
 :   Check only this locale. Repeatable. Default: every locale directory. An unknown locale exits with `2`.
+
+`--reference-locale <CODE>`
+:   The locale `parity` and `variables` compare with. See [Reference locale](#reference-locale).
 
 `--suggest-from <CODE>`
 :   Locales to take suggested translations from for missing and untranslated messages. Only real translations are
@@ -173,6 +228,9 @@ lists. `suggestions` holds translations found in the `--suggest-from` locales.
 
 `--severity <CHECK=SEVERITY>`
 :   Override the severity of a check. Repeatable.
+
+`--output-format <FORMAT>`
+:   `terminal` (default), `json` or `github`. See [Output](#output).
 
 `--report-path <PATH>`
 :   Also write the report to this file.
@@ -200,7 +258,8 @@ lists. `suggestions` holds translations found in the `--suggest-from` locales.
     ```toml
     [tool.ftl-extract.check]
     locales-path = "app/bot/locales"
-    checks = ["syntax", "references", "untranslated"]
+    checks = ["syntax", "duplicates", "references", "untranslated", "parity", "variables"]
+    reference-locale = "en"
     report-format = "terminal"
     ```
 

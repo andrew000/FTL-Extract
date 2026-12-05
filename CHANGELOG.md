@@ -18,8 +18,24 @@
   effect since then; the `comment-junks has no effect and will be removed in 0.13` warning is gone with it, and a
   leftover key is ignored like any other unknown key.
 
+### Added
+
+- `ftl check --output-format github` prints every problem as a GitHub Actions annotation, so it shows up on its line
+  in the pull request. `json` prints the JSON report instead. `output-format` in `[tool.ftl-extract.check]` sets it.
+- `ftl extract --diff` prints a unified diff of every `.ftl` file that changes, or with `--dry-run` would change, to
+  stdout, ready for `git apply`.
+- `ftl check --check duplicates` reports messages and terms defined more than once in one locale, the files
+  `ftl extract` refuses to process. An error by default.
+- `ftl check --check parity` compares the messages and `.ftl` files of every locale with a reference locale, and
+  `--check variables` compares the variables of each message with it. Neither needs the code. The reference locale
+  is `--reference-locale`, `reference-locale` in `[tool.ftl-extract.check]`, or the first of `languages` in
+  `[tool.ftl-extract.extract]` when that locale has a directory. Both are warnings by default;
+  `# ftl-extract: ignore parity` and `ignore variables` opt a message out.
+
 ### Behavior changes
 
+- `ftl check --check all` also runs `duplicates`, and `parity` and `variables` when there is a reference locale.
+  `duplicates` is an error by default, so a locale with a key defined twice now fails `ftl check`.
 - The cache is always on for `ftl extract` and the code-aware `ftl check` checks. Turn it off for an `ftl extract`
   run with `--no-cache`.
 - Without `cache-path`, the cache goes to `.ftl-extract-cache/` next to `pyproject.toml` instead of the current

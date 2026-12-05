@@ -43,6 +43,7 @@ fn make_config(
         line_endings: LineEndings::LF,
         // dry_run leaves the fixtures untouched, so every iteration sees the same files.
         dry_run: true,
+        diff: false,
         cache: false,
         cache_path: None,
         clear_cache: false,
@@ -158,6 +159,7 @@ fn bench_extract_cached(c: &mut Criterion, name: &str, new_key: bool) {
     // The first run writes the fixtures in canonical form, the second records the locales.
     extract(ExtractConfig {
         dry_run: false,
+        diff: false,
         ..config.clone()
     })
     .unwrap();

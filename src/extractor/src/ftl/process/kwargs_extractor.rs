@@ -2,7 +2,8 @@ use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
 use common::{FluentEntries, UnknownReference, VariableOptions, message_variables, term_variables};
-use fluent_syntax::ast::{Message, Term};
+use fluent_syntax::ast::{Expression, InlineExpression, Message, PatternElement, Term};
+use smallvec::SmallVec;
 
 /// Collects the variables (`{ $name }`) a Fluent entry needs from the code that formats it,
 /// following message and term references with the rules of [`common::message_variables`]:
@@ -62,6 +63,36 @@ pub(crate) fn extract_kwargs(
     Ok(collected.variables)
 }
 
+/// The variables of a message whose value holds nothing but text and `{ $name }` placeables,
+/// each name once, in order of first use; `None` for any other entry.
+///
+/// Such a message references nothing, so this is exactly what [`extract_kwargs`] would collect,
+/// without its traversal state and without copying the names. Every key found in code has this
+/// shape, and so do most stored messages.
+pub(crate) fn simple_message_variables(key: &FluentKey) -> Option<SmallVec<&str, 8>> {
+    let FluentEntry::Message(message) = key.entry.as_ref() else {
+        return None;
+    };
+    let mut names: SmallVec<&str, 8> = SmallVec::new();
+    let Some(pattern) = message.value.as_ref() else {
+        return Some(names);
+    };
+    for element in &pattern.elements {
+        match element {
+            PatternElement::TextElement { .. } => {}
+            PatternElement::Placeable {
+                expression: Expression::Inline(InlineExpression::VariableReference { id }),
+            } => {
+                if !names.contains(&id.name.as_str()) {
+                    names.push(id.name.as_str());
+                }
+            }
+            PatternElement::Placeable { .. } => return None,
+        }
+    }
+    Some(names)
+}
+
 /// The stored keys of one locale, seen as a lookup for the collector.
 struct StoredEntries<'a> {
     messages: &'a FastHashMap<String, FluentKey>,
@@ -86,7 +117,7 @@ impl FluentEntries for StoredEntries<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_kwargs;
+    use super::{extract_kwargs, simple_message_variables};
     use crate::ftl::matcher::{FluentEntry, FluentKey};
     use crate::ftl::utils::{FastHashMap, FastHashSet};
     use fluent_syntax::ast::{
@@ -221,6 +252,43 @@ mod tests {
 
     fn keyed(keys: Vec<FluentKey>) -> FastHashMap<String, FluentKey> {
         keys.into_iter().map(|key| (key.key.clone(), key)).collect()
+    }
+
+    /// The shortcut gives what the full traversal gives for text and `{ $name }` placeables,
+    /// each name once, and declines every other shape.
+    #[test]
+    fn test_simple_message_variables_matches_extract_kwargs() {
+        let text = || PatternElement::TextElement {
+            value: "text".to_string(),
+        };
+        let no_entries = FastHashMap::default();
+        for elements in [
+            vec![],
+            vec![text()],
+            vec![text(), variable("a"), text(), variable("b")],
+            vec![variable("a"), variable("a"), variable("b")],
+        ] {
+            let key = message("simple", elements);
+            let mut shortcut = simple_message_variables(&key)
+                .expect("a simple message")
+                .into_iter()
+                .collect::<Vec<_>>();
+            shortcut.sort_unstable();
+            let mut depend_keys = FastHashSet::default();
+            let full = extract_kwargs(&key, &no_entries, &no_entries, &mut depend_keys).unwrap();
+            assert_eq!(shortcut, names(&full));
+            assert!(depend_keys.is_empty());
+        }
+
+        for elements in [
+            vec![variable("a"), message_reference("other")],
+            vec![term_reference("brand")],
+            vec![function_call("NUMBER", "count")],
+            vec![select("count", vec![variable("count")])],
+        ] {
+            assert!(simple_message_variables(&message("complex", elements)).is_none());
+        }
+        assert!(simple_message_variables(&term("brand", vec![text()])).is_none());
     }
 
     fn names(set: &FastHashSet<String>) -> Vec<&str> {

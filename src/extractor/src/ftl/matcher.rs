@@ -7,6 +7,7 @@ use crate::ftl::utils::{FastHashMap, FastHashSet};
 use common::{IgnoreMarker, LineIndex};
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -457,15 +458,15 @@ impl<'a> I18nMatcher<'a> {
     fn add_fluent_key(&mut self, expr: &ruff_python_ast::ExprCall, key: String) {
         let new_fluent_key = self.create_fluent_key(expr, key);
 
-        match self.fluent_keys.get_mut(&new_fluent_key.key) {
-            Some(kept) => {
-                if let Some(conflict) = merge_key_occurrence(kept, new_fluent_key) {
+        // One lookup: most keys are new, and for those the name is copied either way.
+        match self.fluent_keys.entry(new_fluent_key.key.clone()) {
+            Entry::Occupied(mut kept) => {
+                if let Some(conflict) = merge_key_occurrence(kept.get_mut(), new_fluent_key) {
                     self.diagnostics.push(conflict);
                 }
             }
-            None => {
-                self.fluent_keys
-                    .insert(new_fluent_key.key.clone(), new_fluent_key);
+            Entry::Vacant(slot) => {
+                slot.insert(new_fluent_key);
             }
         }
     }

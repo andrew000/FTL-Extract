@@ -4,13 +4,14 @@ use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic};
 use crate::ftl::ftl_importer::{DuplicateKey, ImportResult, Originals, import_ftl_from_dir};
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
-use crate::ftl::process::kwargs_extractor::extract_kwargs;
+use crate::ftl::process::kwargs_extractor::{extract_kwargs, simple_message_variables};
 use crate::ftl::process::serializer::generate_ftl;
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
 use common::write_atomically;
 use log::{debug, info, warn};
 use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use smallvec::SmallVec;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,7 +84,7 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
     log_kwargs_unknown(&in_code_fluent_keys);
 
     let imports = imports?;
-    let code_kwargs = code_kwargs(&in_code_fluent_keys)?;
+    let code_kwargs = code_kwargs(&in_code_fluent_keys);
     let results: Result<Vec<ExtractionStatistics>> = imports
         .into_par_iter()
         .map(|imported| {
@@ -143,30 +144,51 @@ fn log_kwargs_unknown(in_code_fluent_keys: &FastHashMap<String, FluentKey>) {
     }
 }
 
-/// The variables of every key found in code whose calls can be checked (no `**kwargs`).
+/// The variables of every key found in code whose calls can be checked (no `**kwargs`), each
+/// name once.
 ///
 /// A key found in code is a message of `{ $kwarg }` placeables and nothing that references
 /// another entry, so its variables are the same in every locale: they are collected once here
 /// instead of once per locale.
 fn code_kwargs(
     in_code_fluent_keys: &FastHashMap<String, FluentKey>,
-) -> Result<FastHashMap<&str, FastHashSet<String>>> {
-    let no_terms = FastHashMap::default();
+) -> FastHashMap<&str, SmallVec<&str, 8>> {
     in_code_fluent_keys
-        .par_iter()
+        .iter()
         .filter(|(_, fluent_key)| fluent_key.kwargs_unknown.is_none())
         .map(|(key, fluent_key)| {
-            let mut no_references = FastHashSet::default();
-            let kwargs = extract_kwargs(
-                fluent_key,
-                &no_terms,
-                in_code_fluent_keys,
-                &mut no_references,
-            )?;
-            debug_assert!(no_references.is_empty());
-            Ok((key.as_str(), kwargs))
+            let kwargs = simple_message_variables(fluent_key)
+                .expect("a key found in code is a message of text and variables only");
+            (key.as_str(), kwargs)
         })
         .collect()
+}
+
+/// Whether the stored entry needs exactly the variables `code_args` (each name once).
+///
+/// A stored message of text and `{ $name }` placeables only is compared directly; any other
+/// entry is walked with [`extract_kwargs`], which also records the messages it references.
+/// `code_args` is `None` for a key called with `**kwargs`: such an entry is still walked for its
+/// references but is never a mismatch.
+fn stored_kwargs_match(
+    stored_key: &FluentKey,
+    code_args: Option<&SmallVec<&str, 8>>,
+    stored_terms: &FastHashMap<String, FluentKey>,
+    stored_fluent_keys: &FastHashMap<String, FluentKey>,
+    depend_keys: &mut FastHashSet<String>,
+) -> Result<bool> {
+    if let Some(stored_args) = simple_message_variables(stored_key) {
+        return Ok(code_args.is_none_or(|code_args| {
+            stored_args.len() == code_args.len()
+                && code_args.iter().all(|name| stored_args.contains(name))
+        }));
+    }
+
+    let stored_args = extract_kwargs(stored_key, stored_terms, stored_fluent_keys, depend_keys)?;
+    Ok(code_args.is_none_or(|code_args| {
+        stored_args.len() == code_args.len()
+            && code_args.iter().all(|name| stored_args.contains(*name))
+    }))
 }
 
 /// Whether the stored entry carries a `# ftl-extract: ignore ...` marker covering `check`.
@@ -283,7 +305,7 @@ fn process_language(
     stored: ImportResult,
     originals: &Originals,
     in_code_fluent_keys: &FastHashMap<String, FluentKey>,
-    code_kwargs: &FastHashMap<&str, FastHashSet<String>>,
+    code_kwargs: &FastHashMap<&str, SmallVec<&str, 8>>,
     config: &ExtractConfig,
     statistics: &mut ExtractionStatistics,
 ) -> Result<()> {
@@ -295,7 +317,9 @@ fn process_language(
 
     // Compare Code Keys vs Stored Keys (Path mismatch & New keys)
     for (key, fluent_key) in in_code_fluent_keys.iter() {
-        if let Some(stored_key) = stored_fluent_keys.get_mut(key) {
+        // A stored key's `code_path` is never read, so a key found where it is stored needs
+        // nothing here.
+        if let Some(stored_key) = stored_fluent_keys.get(key) {
             if fluent_key.path != stored_key.path {
                 // Path changed: comment old, add new
                 if let Some(old_key) = stored_fluent_keys.remove(key) {
@@ -305,9 +329,6 @@ fn process_language(
 
                 *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
                 *statistics.ftl_keys_updated.get_mut(lang).unwrap() += 1;
-            } else {
-                // Update code path for reference
-                stored_key.code_path = fluent_key.code_path.clone();
             }
         } else {
             // New key
@@ -328,22 +349,18 @@ fn process_language(
             continue;
         };
 
-        // Walked for every key: this is what records the messages the stored message
-        // references, so they are not treated as stale.
-        let stored_args = extract_kwargs(
+        // Checked for every key: this is what records the messages the stored message
+        // references, so they are not treated as stale. A call with `**kwargs` can pass any
+        // variable, so such a key (it has no `code_kwargs` entry) is never a mismatch.
+        let matches = stored_kwargs_match(
             stored_key,
+            code_kwargs.get(key.as_str()),
             &stored_terms,
             &stored_fluent_keys,
             &mut depend_keys,
         )?;
 
-        // A call with `**kwargs` can pass any variable, so the stored message cannot be
-        // checked against the code and is left alone. Such keys have no `code_kwargs` entry.
-        let Some(code_args) = code_kwargs.get(key.as_str()) else {
-            continue;
-        };
-
-        if *code_args != stored_args {
+        if !matches {
             // The message opted out of the kwargs comparison with `# ftl-extract: ignore kwargs`.
             if marker_ignores(stored_key, "kwargs") {
                 debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");

@@ -5,6 +5,7 @@ mod options;
 
 use crate::args::{
     CheckOutputFormat, CheckReportFormat, Cli, Commands, ConfigCommands, FailSeverity,
+    StatsOutputFormat,
 };
 use crate::check_runner::{CheckRunConfig, expand_check_kinds, run_check};
 use crate::config::{load_pyproject_config, render_config_sample};
@@ -14,7 +15,9 @@ use crate::options::{
     write_output_file,
 };
 use check::{
-    has_failing_diagnostics, render_check_github, render_check_json, render_check_terminal,
+    CheckLocaleCache, CheckResult, check_syntax_of_locales_with_cache, has_failing_diagnostics,
+    locale_stats, render_check_github, render_check_json, render_check_terminal, render_stats_json,
+    render_stats_terminal,
 };
 use clap::Parser;
 use extractor::ftl::consts::{
@@ -424,16 +427,11 @@ fn main() -> ExitCode {
                 code_path,
                 locales: cli_or_config_vec(language, pyproject.languages, Vec::new()),
                 suggest_from: cli_or_config_vec(suggest_from, pyproject.suggest_from, Vec::new()),
-                // A reference taken from the extract languages counts only when its directory
-                // exists, so a project without it keeps passing `--check all`; one asked for by
-                // name must exist.
-                reference_locale: reference_locale.or(pyproject.reference_locale).or_else(|| {
-                    extract_pyproject
-                        .languages
-                        .as_ref()
-                        .and_then(|languages| languages.first().cloned())
-                        .filter(|language| output_locales_path.join(language).is_dir())
-                }),
+                reference_locale: resolve_reference_locale(
+                    reference_locale.or(pyproject.reference_locale),
+                    extract_pyproject.languages.as_deref(),
+                    &output_locales_path,
+                ),
                 i18n_keys: i18n_keys_set,
                 i18n_keys_prefix: FastHashSet::from_iter(
                     extract_pyproject.i18n_keys_prefix.unwrap_or_default(),
@@ -498,6 +496,93 @@ fn main() -> ExitCode {
             }
             Some(start_time.elapsed())
         }
+        Some(Commands::Stats {
+            locales_path,
+            language,
+            reference_locale,
+            output_format,
+            fail_under,
+        }) => {
+            let config_source = project_config.as_ref();
+            let pyproject = config_source
+                .and_then(|loaded| loaded.config.check.clone())
+                .unwrap_or_default();
+            let extract_pyproject = config_source
+                .and_then(|loaded| loaded.config.extract.clone())
+                .unwrap_or_default();
+            let base_dir = config_source
+                .map(|loaded| loaded.base_dir.as_path())
+                .unwrap_or_else(|| Path::new("."));
+            let locales_path = match resolve_required_path(
+                locales_path,
+                pyproject.locales_path,
+                base_dir,
+                "Missing locales path. Pass it as an argument or set tool.ftl-extract.check.locales-path",
+            ) {
+                Ok(path) => path,
+                Err(e) => return config_error(e),
+            };
+            let languages = cli_or_config_vec(language, pyproject.languages, Vec::new());
+            let reference_locale = resolve_reference_locale(
+                reference_locale.or(pyproject.reference_locale),
+                extract_pyproject.languages.as_deref(),
+                &locales_path,
+            );
+
+            let start_time = std::time::Instant::now();
+            let cache = match CheckLocaleCache::load(
+                &locales_path,
+                &languages,
+                reference_locale.as_slice(),
+            ) {
+                Ok(cache) => cache,
+                Err(e) => {
+                    error!(target: "cli", "Error during stats: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+
+            // Counts of a file that does not parse would be wrong, so syntax errors stop here.
+            let mut locales = reference_locale.iter().cloned().collect::<Vec<_>>();
+            locales.extend(
+                cache
+                    .checked_locales()
+                    .iter()
+                    .filter(|locale| reference_locale.as_ref() != Some(*locale))
+                    .cloned(),
+            );
+            let syntax = CheckResult::from(check_syntax_of_locales_with_cache(&cache, &locales));
+            if !syntax.diagnostics.is_empty() {
+                eprintln!("{}", render_check_terminal(&syntax));
+                return ExitCode::from(2);
+            }
+
+            let stats = locale_stats(&cache, reference_locale.as_deref());
+            let output = match output_format.unwrap_or(StatsOutputFormat::Terminal) {
+                StatsOutputFormat::Terminal => {
+                    render_stats_terminal(&stats, reference_locale.as_deref())
+                }
+                StatsOutputFormat::Json => render_stats_json(&stats, reference_locale.as_deref()),
+            };
+            println!("{output}");
+
+            if let Some(fail_under) = fail_under {
+                let below = stats
+                    .iter()
+                    .filter(|item| item.percent < fail_under)
+                    .map(|item| format!("{} ({}%)", item.locale, item.percent))
+                    .collect::<Vec<_>>();
+                if !below.is_empty() {
+                    error!(
+                        target: "cli",
+                        "Translated below {fail_under}%: {}",
+                        below.join(", ")
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+            Some(start_time.elapsed())
+        }
         None => {
             info!(target: "cli", "No command provided. Use --help for more information.");
             None
@@ -508,4 +593,19 @@ fn main() -> ExitCode {
         info!(target: "cli", "✅ Done in {:.3?}s.", elapsed.as_secs_f64());
     }
     ExitCode::SUCCESS
+}
+
+/// The locale others are compared with: the one asked for by name, which must exist, or else
+/// the first of the extract `languages` when its directory exists, so a project without it
+/// keeps working.
+fn resolve_reference_locale(
+    named: Option<String>,
+    extract_languages: Option<&[String]>,
+    locales_path: &Path,
+) -> Option<String> {
+    named.or_else(|| {
+        extract_languages
+            .and_then(|languages| languages.first().cloned())
+            .filter(|language| locales_path.join(language).is_dir())
+    })
 }

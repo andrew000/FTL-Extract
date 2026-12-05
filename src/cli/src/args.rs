@@ -174,6 +174,35 @@ pub(crate) enum Commands {
         #[arg(long, value_enum)]
         report_format: Option<CheckReportFormat>,
     },
+    /// Show how far each locale is translated
+    Stats {
+        /// Path to locales directory containing locale folders (e.g. en, uk)
+        #[arg()]
+        locales_path: Option<PathBuf>,
+
+        /// Locale codes to show
+        #[arg(short = 'l', long = "language", default_values_t = Vec::<String>::new())]
+        language: Vec<String>,
+
+        /// Locale whose messages the others are measured against; defaults to the check
+        /// section's `reference-locale`, then to the first of the extract section's `languages`
+        #[arg(long)]
+        reference_locale: Option<String>,
+
+        /// Format printed to stdout
+        #[arg(long, value_enum)]
+        output_format: Option<StatsOutputFormat>,
+
+        /// Exit with 1 when a shown locale is translated below this percent
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        fail_under: Option<u8>,
+    },
+}
+
+#[derive(PartialEq, Clone, Debug, clap::ValueEnum)]
+pub(crate) enum StatsOutputFormat {
+    Terminal,
+    Json,
 }
 
 #[derive(Subcommand)]

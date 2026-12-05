@@ -24,12 +24,16 @@ jobs:
 
       - name: Check that the .ftl files are up to date
         run: uvx --from FTL-Extract ftl extract --dry-run --diff
+
+      - name: Translation progress
+        run: uvx --from FTL-Extract ftl stats --fail-under 90
 ```
 
 The first step fails when [`ftl check`](commands/check.md) finds errors. With `--output-format github` every problem
 is a [workflow annotation](commands/check.md#output), shown on its line in the pull request. The second fails when
 someone changed the code without running `ftl extract`: with `--dry-run`, `ftl extract` writes nothing, lists every
-file it would change, and exits with `1` if there is any. `--diff` prints what would change in each of them.
+file it would change, and exits with `1` if there is any. `--diff` prints what would change in each of them. The third prints a table of [translation progress](commands/stats.md)
+and fails when a locale is below 90% translated.
 
 If FTL-Extract is a dev dependency of the project, use `uv run ftl check` instead of `uvx`, so CI uses the version
 from your lock file.

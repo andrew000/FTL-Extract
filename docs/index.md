@@ -21,6 +21,10 @@ dependencies at runtime and handles tens of thousands of keys in well under a se
 :   Validates translations for CI: syntax errors, broken references, keys missing from a locale, keys no longer used,
     untranslated placeholders, and variables that do not match the code. See [ftl check](commands/check.md).
 
+`ftl stats`
+:   Shows how far each locale is translated, as a table or JSON, and can fail CI below a percent. See
+    [ftl stats](commands/stats.md).
+
 ## Installation
 
 === "uv"

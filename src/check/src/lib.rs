@@ -1,6 +1,7 @@
 mod checks;
 mod parser;
 mod render;
+mod stats;
 mod types;
 
 pub use checks::{
@@ -15,6 +16,7 @@ pub use parser::CheckLocaleCache;
 pub use render::{
     has_failing_diagnostics, render_check_github, render_check_json, render_check_terminal,
 };
+pub use stats::{LocaleStats, locale_stats, render_stats_json, render_stats_terminal};
 pub use types::{
     CheckCodeAwareCheckConfig, CheckCodeConfig, CheckKwargsConfig, CheckKwargsResult,
     CheckLocaleConfig, CheckMissingConfig, CheckMissingResult, CheckReferencesConfig,

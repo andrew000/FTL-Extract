@@ -5,6 +5,7 @@ use anyhow::Result;
 use common::{FastHashMap, FastHashSet, IgnoreMarker};
 use extractor::ftl::diagnostics::ExtractedCode;
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Pattern, PatternElement};
+use std::path::Path;
 
 pub fn check_stale(config: CheckStaleConfig) -> Result<CheckStaleResult> {
     run_code_aware_check(config, check_stale_with_cache)
@@ -14,43 +15,38 @@ pub fn check_stale_with_cache(
     cache: &CheckLocaleCache,
     extracted: &ExtractedCode,
 ) -> Result<CheckStaleResult> {
+    // Borrowed, so a lookup needs no copy of the name or the path.
     let used_keys = extracted
         .keys
         .iter()
-        .map(|key| (key.key.clone(), key.ftl_path.clone()))
+        .map(|key| (key.key.as_str(), key.ftl_path.as_path()))
         .collect::<FastHashSet<_>>();
 
     let mut stale_keys = Vec::new();
     for locale in cache.checked_locales() {
-        let locale_path = cache.locales_path().join(locale);
+        let files = cache.message_files(locale)?;
         let referenced_messages = live_referenced_messages(cache, locale, &used_keys);
 
-        for entry in cache.messages(locale)? {
-            let relative_to_locale = entry
-                .file_path
-                .strip_prefix(&locale_path)
-                .unwrap_or(&entry.file_path)
-                .to_path_buf();
-            if entry.ignored.ignores("stale") {
-                continue;
-            }
-            if used_keys.contains(&(entry.key.clone(), relative_to_locale)) {
-                continue;
-            }
-            if referenced_messages.contains(&entry.key) {
-                continue;
-            }
+        for file in files {
+            for entry in file.messages() {
+                if entry.ignored.ignores("stale")
+                    || used_keys.contains(&(entry.key.as_str(), file.relative_to_locale.as_path()))
+                    || referenced_messages.contains(entry.key.as_str())
+                {
+                    continue;
+                }
 
-            stale_keys.push(StaleKey {
-                locale: locale.clone(),
-                file_path: entry
-                    .file_path
-                    .strip_prefix(cache.locales_path())
-                    .unwrap_or(&entry.file_path)
-                    .to_path_buf(),
-                line: entry.line,
-                key: entry.key,
-            });
+                stale_keys.push(StaleKey {
+                    locale: locale.clone(),
+                    file_path: entry
+                        .file_path
+                        .strip_prefix(cache.locales_path())
+                        .unwrap_or(&entry.file_path)
+                        .to_path_buf(),
+                    line: entry.line,
+                    key: entry.key.clone(),
+                });
+            }
         }
     }
 
@@ -69,57 +65,62 @@ pub fn check_stale_with_cache(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ReferenceNode {
-    Message(String),
-    Term(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ReferenceNode<'a> {
+    Message(&'a str),
+    Term(&'a str),
 }
 
-fn live_referenced_messages(
-    cache: &CheckLocaleCache,
+/// The messages reachable through references from a message the code uses or one that opted
+/// out of the stale check. Names are borrowed from the parsed files, and only entries that
+/// reference something get an edge list, which most messages do not.
+fn live_referenced_messages<'a>(
+    cache: &'a CheckLocaleCache,
     locale: &str,
-    used_keys: &FastHashSet<(String, std::path::PathBuf)>,
-) -> FastHashSet<String> {
-    let mut graph: FastHashMap<ReferenceNode, FastHashSet<ReferenceNode>> = FastHashMap::default();
-    let mut roots = FastHashSet::default();
+    used_keys: &FastHashSet<(&str, &Path)>,
+) -> FastHashSet<&'a str> {
+    let mut graph: FastHashMap<ReferenceNode<'a>, Vec<ReferenceNode<'a>>> = FastHashMap::default();
+    let mut roots = Vec::new();
+    let mut references = Vec::new();
 
     for file in cache.files(locale) {
         for located in &file.entries {
-            match &located.entry {
+            let node = match &located.entry {
                 Entry::Message(message) => {
-                    let node = ReferenceNode::Message(message.id.name.clone());
+                    let node = ReferenceNode::Message(message.id.name.as_str());
                     // Messages ignored for `stale` count as used, so what they reference stays live.
-                    if IgnoreMarker::parse(message.comment.as_ref())
-                        .is_some_and(|marker| marker.ignores("stale"))
-                        || used_keys
-                            .contains(&(message.id.name.clone(), file.relative_to_locale.clone()))
+                    if used_keys
+                        .contains(&(message.id.name.as_str(), file.relative_to_locale.as_path()))
+                        || IgnoreMarker::parse(message.comment.as_ref())
+                            .is_some_and(|marker| marker.ignores("stale"))
                     {
-                        roots.insert(node.clone());
+                        roots.push(node);
                     }
-                    let references = graph.entry(node).or_default();
                     if let Some(pattern) = &message.value {
-                        collect_pattern_references(pattern, references);
+                        collect_pattern_references(pattern, &mut references);
                     }
                     for attribute in &message.attributes {
-                        collect_pattern_references(&attribute.value, references);
+                        collect_pattern_references(&attribute.value, &mut references);
                     }
+                    node
                 }
                 Entry::Term(term) => {
-                    let references = graph
-                        .entry(ReferenceNode::Term(term.id.name.clone()))
-                        .or_default();
-                    collect_pattern_references(&term.value, references);
+                    collect_pattern_references(&term.value, &mut references);
                     for attribute in &term.attributes {
-                        collect_pattern_references(&attribute.value, references);
+                        collect_pattern_references(&attribute.value, &mut references);
                     }
+                    ReferenceNode::Term(term.id.name.as_str())
                 }
-                _ => {}
+                _ => continue,
+            };
+            if !references.is_empty() {
+                graph.entry(node).or_default().append(&mut references);
             }
         }
     }
 
-    let mut seen = roots.clone();
-    let mut stack = roots.into_iter().collect::<Vec<_>>();
+    let mut seen = roots.iter().copied().collect::<FastHashSet<_>>();
+    let mut stack = roots;
     let mut referenced_messages = FastHashSet::default();
 
     while let Some(node) = stack.pop() {
@@ -127,12 +128,12 @@ fn live_referenced_messages(
             continue;
         };
 
-        for reference in references {
+        for &reference in references {
             if let ReferenceNode::Message(message) = reference {
-                referenced_messages.insert(message.clone());
+                referenced_messages.insert(message);
             }
-            if seen.insert(reference.clone()) {
-                stack.push(reference.clone());
+            if seen.insert(reference) {
+                stack.push(reference);
             }
         }
     }
@@ -140,9 +141,9 @@ fn live_referenced_messages(
     referenced_messages
 }
 
-fn collect_pattern_references(
-    pattern: &Pattern<String>,
-    references: &mut FastHashSet<ReferenceNode>,
+fn collect_pattern_references<'a>(
+    pattern: &'a Pattern<String>,
+    references: &mut Vec<ReferenceNode<'a>>,
 ) {
     for element in &pattern.elements {
         if let PatternElement::Placeable { expression } = element {
@@ -151,9 +152,9 @@ fn collect_pattern_references(
     }
 }
 
-fn collect_expression_references(
-    expression: &Expression<String>,
-    references: &mut FastHashSet<ReferenceNode>,
+fn collect_expression_references<'a>(
+    expression: &'a Expression<String>,
+    references: &mut Vec<ReferenceNode<'a>>,
 ) {
     match expression {
         Expression::Inline(inline) => collect_inline_references(inline, references),
@@ -166,16 +167,16 @@ fn collect_expression_references(
     }
 }
 
-fn collect_inline_references(
-    inline: &InlineExpression<String>,
-    references: &mut FastHashSet<ReferenceNode>,
+fn collect_inline_references<'a>(
+    inline: &'a InlineExpression<String>,
+    references: &mut Vec<ReferenceNode<'a>>,
 ) {
     match inline {
         InlineExpression::MessageReference { id, .. } => {
-            references.insert(ReferenceNode::Message(id.name.clone()));
+            references.push(ReferenceNode::Message(id.name.as_str()));
         }
         InlineExpression::TermReference { id, arguments, .. } => {
-            references.insert(ReferenceNode::Term(id.name.clone()));
+            references.push(ReferenceNode::Term(id.name.as_str()));
             if let Some(arguments) = arguments {
                 for positional in &arguments.positional {
                     collect_inline_references(positional, references);

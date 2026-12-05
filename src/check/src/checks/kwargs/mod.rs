@@ -48,7 +48,7 @@ pub fn check_kwargs_with_cache(
             }
             let Some(locale_message) = locale_messages
                 .by_expected_path
-                .get(&(code_key.key.clone(), code_key.ftl_path.clone()))
+                .get(&(code_key.key.as_str(), code_key.ftl_path.as_path()))
             else {
                 continue;
             };
@@ -65,8 +65,7 @@ pub fn check_kwargs_with_cache(
 
             let code_kwargs = code_key.kwargs.iter().cloned().collect::<FastHashSet<_>>();
             let ftl_kwargs = locale_messages
-                .message_kwargs(&locale_message.key)
-                .cloned()
+                .message_kwargs(locale_message.key)
                 .unwrap_or_default();
 
             let mut missing_kwargs = ftl_kwargs
@@ -87,7 +86,7 @@ pub fn check_kwargs_with_cache(
             mismatches.push(KwargsMismatch {
                 locale: locale.clone(),
                 key: code_key.key.clone(),
-                file_path: locale_message.path.clone(),
+                file_path: locale_message.path.to_path_buf(),
                 line: locale_message.line,
                 code_location: code_key.code_location.clone().map(Into::into),
                 missing_kwargs,

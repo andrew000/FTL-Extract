@@ -4,7 +4,7 @@ use crate::types::{CheckMissingConfig, CheckMissingResult, MissingKey};
 use anyhow::Result;
 use common::FastHashSet;
 use extractor::ftl::diagnostics::ExtractedCode;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn check_missing(config: CheckMissingConfig) -> Result<CheckMissingResult> {
     run_code_aware_check(config, check_missing_with_cache)
@@ -18,7 +18,7 @@ pub fn check_missing_with_cache(
     for locale in cache.checked_locales() {
         let existing = existing_locale_keys(cache, locale)?;
         for code_key in &extracted.keys {
-            if !existing.contains(&(code_key.key.clone(), code_key.ftl_path.clone())) {
+            if !existing.contains(&(code_key.key.as_str(), code_key.ftl_path.as_path())) {
                 missing_keys.push(MissingKey {
                     locale: locale.clone(),
                     key: code_key.key.clone(),
@@ -36,21 +36,18 @@ pub fn check_missing_with_cache(
     })
 }
 
-fn existing_locale_keys(
-    cache: &CheckLocaleCache,
+/// The messages of `locale` by name and file relative to the locale, borrowed from the cache.
+fn existing_locale_keys<'a>(
+    cache: &'a CheckLocaleCache,
     locale: &str,
-) -> Result<FastHashSet<(String, PathBuf)>> {
-    let locale_path = cache.locales_path().join(locale);
-    let entries = cache.messages(locale)?;
-    Ok(entries
+) -> Result<FastHashSet<(&'a str, &'a Path)>> {
+    Ok(cache
+        .message_files(locale)?
         .into_iter()
-        .filter_map(|entry| {
-            let relative_path = entry
-                .file_path
-                .strip_prefix(&locale_path)
-                .ok()?
-                .to_path_buf();
-            Some((entry.key, relative_path))
+        .flat_map(|file| {
+            file.messages()
+                .iter()
+                .map(|entry| (entry.key.as_str(), file.relative_to_locale.as_path()))
         })
         .collect())
 }

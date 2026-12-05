@@ -18,8 +18,10 @@ dependencies at runtime and handles tens of thousands of keys in well under a se
     know its arguments. See [ftl stub](commands/stub.md).
 
 `ftl check`
-:   Validates translations for CI: syntax errors, broken references, keys missing from a locale, keys no longer used,
-    untranslated placeholders, and variables that do not match the code. See [ftl check](commands/check.md).
+:   Validates translations for CI: syntax errors, duplicate keys, broken references, keys missing from a locale, keys
+    no longer used, untranslated placeholders, variables that do not match the code, and messages, files and variables
+    that differ from a reference locale. Problems can be printed as GitHub Actions annotations. See
+    [ftl check](commands/check.md).
 
 `ftl stats`
 :   Shows how far each locale is translated, as a table or JSON, and can fail CI below a percent. See

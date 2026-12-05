@@ -10,37 +10,45 @@ the [extraction cache](extract.md#the-extraction-cache); `--no-cache` turns it o
 checkout.
 
 ```shell
-ftl check app/locales --code-path app -l uk --suggest-from en
+ftl check app/locales --code-path app -l uk --reference-locale en --suggest-from en
 ```
 
 ```
-FTL check failed: 2 problems
+FTL check failed: 4 problems
 
 Locale: uk
 
+warn[parity]: file `buttons.ftl` exists in reference locale `en` but not in locale `uk`
+  file: uk/buttons.ftl
+
+warn[variables]: key `welcome` in locale `uk` has other variables than in reference locale `en`
+  file: uk/_default.ftl:1
+  missing variables: name
+  extra variables: user
+
 error[missing]: key `button-help` is used in code but missing in locale `uk`
   file: uk/buttons.ftl
-  code: app/handlers.py:12:10
+  code: app/handlers.py:6:12
 
 error[kwargs]: key `welcome` in locale `uk` has variable mismatch
-  file: uk/_default.ftl:2
-  code: app/handlers.py:5:12
+  file: uk/_default.ftl:1
+  code: app/handlers.py:2:12
   missing in code: user
   unused in ftl: name
 
 Summary:
 - Errors: 2
-- Warnings: 0
+- Warnings: 2
 - Checks:
   - duplicates: passed
   - kwargs: failed (1 errors, 0 warnings)
   - missing: failed (1 errors, 0 warnings)
-  - parity: passed
+  - parity: failed (0 errors, 1 warnings)
   - references: passed
   - stale: passed
   - syntax: passed
   - untranslated: passed
-  - variables: passed
+  - variables: failed (0 errors, 1 warnings)
 ```
 
 The options can come from [`[tool.ftl-extract.check]`](../configuration.md#toolftl-extractcheck). The way Python
@@ -60,7 +68,7 @@ finds exactly the keys `ftl extract` finds.
 | `kwargs`       | yes                 | Messages whose variables differ from the keyword arguments in code.     |
 | `parity`       |                     | Messages and `.ftl` files that a locale has and the [reference locale](#reference-locale) does not, or the other way round. |
 | `variables`    |                     | Messages whose variables differ from the same message in the reference locale. |
-| `extraction`   | yes                 | Python files that cannot be read or parsed. Reported by the three checks above, since their results are incomplete while such files exist. |
+| `extraction`   | yes                 | Python files that cannot be read or parsed. Reported by `missing`, `stale` and `kwargs`, since their results are incomplete while such files exist. |
 
 `--check all`, or no `--check` at all, runs every check, so it needs a code path too; without one the command exits
 with `2`. To check only the locale files, list the checks: `--check syntax --check references --check untranslated`.

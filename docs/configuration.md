@@ -6,6 +6,7 @@ Every option can be given on the command line or stored in `pyproject.toml`, one
 [tool.ftl-extract.extract]
 [tool.ftl-extract.stub]
 [tool.ftl-extract.check]
+[tool.ftl-extract.rename]
 ```
 
 ## How options are resolved

@@ -12,13 +12,15 @@ ftl rename menu-title menu-header
 ```
 
 ```
-Rename statistics:
-  - Calls in code: 3
-  - Renamed in locales: en, uk
-  - References: 1
-  - Files changed: 4
-Run `ftl stub` if the project keeps a stub
+[INFO  cli] Rename statistics:
+[INFO  cli]   - Calls in code: 3
+[INFO  cli]   - Renamed in locales: en, uk
+[INFO  cli]   - References: 1
+[INFO  cli]   - Files changed: 4
+[INFO  cli] Run `ftl stub` if the project keeps a stub
 ```
+
+The `ftl stub` hint shows when the name changed; a move alone leaves the stub as it is.
 
 Paths and the way code is scanned (`code-path`, `locales-path`, `i18n-keys`, `exclude-dirs`, `default-ftl-file`,
 `line-endings` and so on) are read from [`[tool.ftl-extract.extract]`](../configuration.md#toolftl-extractextract), so
@@ -60,10 +62,10 @@ ftl rename menu-title menu-title --to menu.ftl
 ```
 
 The calls get `_path="menu.ftl"`, or have their `_path=` string changed. `--to` takes a path as `_path=` does,
-relative to the locale directory: `menu.ftl`, `pages/menu.ftl`, or a directory such as `pages`, which means
+relative to the locale directory, but without `./` or empty segments: `menu.ftl`, `pages/menu.ftl`, or a directory such as `pages`, which means
 `pages/_default.ftl` (the `default-ftl-file`). Calls without `_path=` already point to `default-ftl-file`, so moving
-there leaves them as they are. A file the move leaves with no messages, terms or comments is deleted;
-`--diff` shows it as a diff to `/dev/null`. The directory it was in is kept, even when empty.
+there leaves them as they are. A file the move leaves with no messages, terms or comments is deleted
+and listed as `Deleted <path> (left without entries)`; `--diff` shows it as a diff to `/dev/null`. The directory it was in is kept, even when empty.
 A locale whose file still holds a comment keeps it, so `ftl check --check parity` warns that the file exists only
 there.
 

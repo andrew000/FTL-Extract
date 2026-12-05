@@ -4,7 +4,16 @@
 code that uses them. It finds every translation key in your `.py` files and writes the `.ftl` files for each locale:
 new keys are added, keys the code no longer uses are commented out, and existing translations are left alone.
 
-The `ftl` CLI is written in Rust and ships as a native binary inside the Python wheel.
+Around that, it can:
+
+- generate a `.pyi` stub, so editors autocomplete `i18n.menu.title()` and type checkers know its arguments;
+- check translations in CI: syntax, duplicate keys, broken references, missing and unused keys, placeholders, and
+  variables, messages and files that differ from the code or from a reference locale, with GitHub Actions annotations;
+- show how far each locale is translated, and fail below a percent;
+- rename a message, or move it to another `.ftl` file, in the code and every locale at once.
+
+The `ftl` CLI is written in Rust and ships as a native binary inside the Python wheel, so it needs no Python
+dependencies at runtime.
 
 📖 **Documentation: <https://ftl-extract.readthedocs.io/>**
 
@@ -15,6 +24,9 @@ uv add --dev FTL-Extract
 # or
 pip install FTL-Extract
 ```
+
+Python 3.11 to 3.15. Wheels are published for Linux (manylinux and musllinux, x86_64 and aarch64), Windows (x86_64)
+and macOS (arm64 and x86_64).
 
 ## Quick start
 

@@ -29,6 +29,19 @@ Either the code no longer uses the key, or it passes different variables than th
 To get warnings instead, use `--comment-keys-mode warn`. To keep a single message, use an
 [ignore marker](concepts/ignore-markers.md).
 
+## How do I rename a key or move it to another file?
+
+Use [`ftl rename`](commands/rename.md). It rewrites the calls in code and the message in every locale, so the
+translations stay:
+
+```shell
+ftl rename menu-title menu-header
+ftl rename menu-title menu-title --to menu.ftl
+```
+
+Changing the key in code by hand and running `ftl extract` instead writes a placeholder for the new key and comments
+the old translation out.
+
 ## Why is a key reported as both missing and stale?
 
 The key lives in a different file than the code says. See

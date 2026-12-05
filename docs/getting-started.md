@@ -160,6 +160,7 @@ Summary:
 - Errors: 0
 - Warnings: 1
 - Checks:
+  - duplicates: passed
   - kwargs: passed
   - missing: passed
   - references: passed

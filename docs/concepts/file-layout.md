@@ -16,8 +16,9 @@ i18n.menu.title(_path="menu.ftl")                 # en/menu.ftl
 LazyProxy("button-help", _path="buttons.ftl")     # en/buttons.ftl
 ```
 
-A `_path` without an extension is a directory, and the key goes to its default file. `_path` must be a string
-literal; it is never treated as a Fluent variable.
+A `_path` without an extension is a directory, and the key goes to its default file. `./menu.ftl` is the same file as
+`menu.ftl`, and `pages//menu.ftl` the same as `pages/menu.ftl`. `_path` must be a string literal; it is
+never treated as a Fluent variable.
 
 `_path` must stay inside the locale directory and name a `.ftl` file or a directory. `ftl extract` refuses, before it
 writes anything, a `_path` that:
@@ -62,4 +63,5 @@ page-title = Page title
 
 This is intentional: `ftl extract` owns the layout and always writes a key to the file named by `_path` (or the
 default file). It surprises people who organized their files by hand. Either add the matching `_path=` in code, or
-run `ftl extract`, which moves the key to the expected file and comments out the old copy.
+move the message with [`ftl rename KEY KEY --to FILE`](../commands/rename.md#moving-to-another-file), which keeps its
+translations. `ftl extract` would instead write a placeholder to the expected file and comment out the old copy.

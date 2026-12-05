@@ -10,9 +10,9 @@ The `ftl` binary is a Rust workspace packaged as a Python wheel:
 | Crate           | Contents                                       |
 |-----------------|------------------------------------------------|
 | `src/cli`       | The `ftl` binary: arguments and configuration. |
-| `src/extractor` | Key extraction from Python and `.ftl` updates. |
+| `src/extractor` | Key extraction from Python, `.ftl` updates and `ftl rename`. |
 | `src/stub`      | `.pyi` stub generation.                        |
-| `src/check`     | The `ftl check` validations and reports.       |
+| `src/check`     | The `ftl check` validations and reports, and `ftl stats`. |
 | `src/common`    | Code shared by the crates above.               |
 
 ## Development commands

@@ -4,7 +4,7 @@ use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic};
 use crate::ftl::ftl_importer::{DuplicateKey, ImportResult, Originals, import_ftl_from_dir};
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
-use crate::ftl::process::kwargs_extractor::{extract_kwargs, simple_message_variables};
+use crate::ftl::process::kwargs_extractor::{extract_kwargs_without, simple_message_variables};
 use crate::ftl::process::serializer::generate_ftl;
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
@@ -84,7 +84,6 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
     log_kwargs_unknown(&in_code_fluent_keys);
 
     let imports = imports?;
-    let code_kwargs = code_kwargs(&in_code_fluent_keys);
     let results: Result<Vec<ExtractionStatistics>> = imports
         .into_par_iter()
         .map(|imported| {
@@ -101,7 +100,6 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
                 stored,
                 &originals,
                 &in_code_fluent_keys,
-                &code_kwargs,
                 &config,
                 &mut statistics,
             )?;
@@ -113,7 +111,6 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
     let results = results?;
 
     if config.leak_memory {
-        std::mem::forget(code_kwargs);
         std::mem::forget(in_code_fluent_keys);
     }
 
@@ -144,37 +141,33 @@ fn log_kwargs_unknown(in_code_fluent_keys: &FastHashMap<String, FluentKey>) {
     }
 }
 
-/// The variables of every key found in code whose calls can be checked (no `**kwargs`), each
-/// name once.
+/// The variables of a key found in code, each name once; `None` when a call passes `**kwargs`
+/// and the variables cannot be checked.
 ///
 /// A key found in code is a message of `{ $kwarg }` placeables and nothing that references
-/// another entry, so its variables are the same in every locale: they are collected once here
-/// instead of once per locale.
-fn code_kwargs(
-    in_code_fluent_keys: &FastHashMap<String, FluentKey>,
-) -> FastHashMap<&str, SmallVec<&str, 8>> {
-    in_code_fluent_keys
-        .iter()
-        .filter(|(_, fluent_key)| fluent_key.kwargs_unknown.is_none())
-        .map(|(key, fluent_key)| {
-            let kwargs = simple_message_variables(fluent_key)
-                .expect("a key found in code is a message of text and variables only");
-            (key.as_str(), kwargs)
-        })
-        .collect()
+/// another entry, so this is a walk over its few elements, cheaper than looking it up.
+fn code_args(fluent_key: &FluentKey) -> Option<SmallVec<&str, 8>> {
+    if fluent_key.kwargs_unknown.is_some() {
+        return None;
+    }
+    Some(
+        simple_message_variables(fluent_key)
+            .expect("a key found in code is a message of text and variables only"),
+    )
 }
 
 /// Whether the stored entry needs exactly the variables `code_args` (each name once).
 ///
 /// A stored message of text and `{ $name }` placeables only is compared directly; any other
-/// entry is walked with [`extract_kwargs`], which also records the messages it references.
-/// `code_args` is `None` for a key called with `**kwargs`: such an entry is still walked for its
-/// references but is never a mismatch.
+/// entry is walked with [`extract_kwargs`], which also records the messages it references,
+/// treating those in `removed` as absent. `code_args` is `None` for a key called with
+/// `**kwargs`: such an entry is still walked for its references but is never a mismatch.
 fn stored_kwargs_match(
     stored_key: &FluentKey,
     code_args: Option<&SmallVec<&str, 8>>,
     stored_terms: &FastHashMap<String, FluentKey>,
     stored_fluent_keys: &FastHashMap<String, FluentKey>,
+    removed: &FastHashSet<&str>,
     depend_keys: &mut FastHashSet<String>,
 ) -> Result<bool> {
     if let Some(stored_args) = simple_message_variables(stored_key) {
@@ -184,7 +177,13 @@ fn stored_kwargs_match(
         }));
     }
 
-    let stored_args = extract_kwargs(stored_key, stored_terms, stored_fluent_keys, depend_keys)?;
+    let stored_args = extract_kwargs_without(
+        stored_key,
+        stored_terms,
+        stored_fluent_keys,
+        removed,
+        depend_keys,
+    )?;
     Ok(code_args.is_none_or(|code_args| {
         stored_args.len() == code_args.len()
             && code_args.iter().all(|name| stored_args.contains(*name))
@@ -305,7 +304,6 @@ fn process_language(
     stored: ImportResult,
     originals: &Originals,
     in_code_fluent_keys: &FastHashMap<String, FluentKey>,
-    code_kwargs: &FastHashMap<&str, SmallVec<&str, 8>>,
     config: &ExtractConfig,
     statistics: &mut ExtractionStatistics,
 ) -> Result<()> {
@@ -315,48 +313,52 @@ fn process_language(
     let mut keys_to_comment: FastHashMap<String, FluentKey> = FastHashMap::default();
     let mut keys_to_add: FastHashMap<String, FluentKey> = FastHashMap::default();
 
-    // Compare Code Keys vs Stored Keys (Path mismatch & New keys)
+    // The stored map is only read until the end, where the keys to comment are moved out of it
+    // in one pass. Until then a stored key that is replaced is listed in `replaced`, and
+    // reference resolution treats it as already gone, exactly as when it used to be removed
+    // from the map on the spot. Each key found in code is looked up once.
+    //
+    // Keys whose `_path` changed are replaced before any message is walked, so a reference to
+    // one of them is unknown; keys whose variables changed are replaced only after every key
+    // found in code has been walked.
+    let mut replaced: FastHashSet<&str> = FastHashSet::default();
+    let mut same_path: Vec<(&String, &FluentKey, &FluentKey)> = Vec::new();
+
     for (key, fluent_key) in in_code_fluent_keys.iter() {
         // A stored key's `code_path` is never read, so a key found where it is stored needs
         // nothing here.
-        if let Some(stored_key) = stored_fluent_keys.get(key) {
-            if fluent_key.path != stored_key.path {
+        match stored_fluent_keys.get(key) {
+            Some(stored_key) if fluent_key.path == stored_key.path => {
+                same_path.push((key, fluent_key, stored_key));
+            }
+            Some(_) => {
                 // Path changed: comment old, add new
-                if let Some(old_key) = stored_fluent_keys.remove(key) {
-                    keys_to_comment.insert(key.clone(), old_key);
-                }
+                replaced.insert(key);
                 keys_to_add.insert(key.clone(), fluent_key.clone());
-
                 *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
                 *statistics.ftl_keys_updated.get_mut(lang).unwrap() += 1;
             }
-        } else {
-            // New key
-            keys_to_add.insert(key.clone(), fluent_key.clone());
-            *statistics.ftl_keys_added.get_mut(lang).unwrap() += 1;
+            None => {
+                keys_to_add.insert(key.clone(), fluent_key.clone());
+                *statistics.ftl_keys_added.get_mut(lang).unwrap() += 1;
+            }
         }
     }
 
     // Compare Key Kwargs
     let mut depend_keys: FastHashSet<String> = FastHashSet::default();
+    let mut kwargs_mismatches: Vec<&str> = Vec::new();
 
-    // Mismatches are collected first and removed afterwards, so the stored map stays
-    // borrowed for reference resolution instead of being copied before the loop.
-    let mut kwargs_mismatches: Vec<(&String, &FluentKey)> = Vec::new();
-
-    for (key, fluent_key) in in_code_fluent_keys.iter() {
-        let Some(stored_key) = stored_fluent_keys.get(key) else {
-            continue;
-        };
-
+    for (key, fluent_key, stored_key) in same_path {
         // Checked for every key: this is what records the messages the stored message
         // references, so they are not treated as stale. A call with `**kwargs` can pass any
-        // variable, so such a key (it has no `code_kwargs` entry) is never a mismatch.
+        // variable, so such a key is never a mismatch.
         let matches = stored_kwargs_match(
             stored_key,
-            code_kwargs.get(key.as_str()),
+            code_args(fluent_key).as_ref(),
             &stored_terms,
             &stored_fluent_keys,
+            &replaced,
             &mut depend_keys,
         )?;
 
@@ -366,55 +368,52 @@ fn process_language(
                 debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");
                 continue;
             }
-            kwargs_mismatches.push((key, fluent_key));
-        }
-    }
-
-    for (key, fluent_key) in kwargs_mismatches {
-        if let Some(stored_key) = stored_fluent_keys.remove(key) {
-            keys_to_comment.insert(key.clone(), stored_key);
+            kwargs_mismatches.push(key);
             keys_to_add.insert(key.clone(), fluent_key.clone());
-
             *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
             *statistics.ftl_keys_updated.get_mut(lang).unwrap() += 1;
         }
     }
+    replaced.extend(kwargs_mismatches);
 
     // Stored keys the code never calls but which opted out of the stale check with
     // `# ftl-extract: ignore stale` are treated as if the code used them: kept, and walked so
-    // that the messages they reference are kept too (the same roots `ftl check` uses).
+    // that the messages they reference are kept too (the same roots `ftl check` uses). The
+    // marker is checked first: most messages have no comment, so most keys need no lookup.
     let mut kept_by_marker: Vec<&String> = stored_fluent_keys
         .iter()
         .filter(|(key, stored_key)| {
-            !in_code_fluent_keys.contains_key(*key) && marker_ignores(stored_key, "stale")
+            marker_ignores(stored_key, "stale") && !in_code_fluent_keys.contains_key(*key)
         })
         .map(|(key, _)| key)
         .collect();
     kept_by_marker.sort();
     for key in &kept_by_marker {
         debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale");
-        extract_kwargs(
+        extract_kwargs_without(
             &stored_fluent_keys[*key],
             &stored_terms,
             &stored_fluent_keys,
+            &replaced,
             &mut depend_keys,
         )?;
     }
     let kept_by_marker: FastHashSet<String> = kept_by_marker.into_iter().cloned().collect();
 
-    // Identify obsolete keys (in stored but not in code)
-    stored_fluent_keys.retain(|key, val| {
-        if in_code_fluent_keys.contains_key(key)
-            || depend_keys.contains(key)
-            || kept_by_marker.contains(key)
-        {
-            true
+    // Replaced keys and obsolete keys (stored but neither in code nor needed) are moved out to
+    // be commented.
+    for (key, stored_key) in stored_fluent_keys.extract_if(|key, _| {
+        if in_code_fluent_keys.contains_key(key) {
+            !replaced.is_empty() && replaced.contains(key.as_str())
         } else {
-            keys_to_comment.insert(key.clone(), val.clone());
-            *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
-            false
+            !depend_keys.contains(key) && !kept_by_marker.contains(key)
         }
-    });
+    }) {
+        if !replaced.contains(key.as_str()) {
+            *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
+        }
+        keys_to_comment.insert(key, stored_key);
+    }
 
     handle_comment_keys(&mut keys_to_comment, &mut keys_to_add, &lang_dir, config);
 
@@ -1784,6 +1783,51 @@ i18n.get("nested", _path="pages/main.ftl")
         assert_eq!(
             error.to_string(),
             "Message `broken` in _default.ftl references unknown message `missing`"
+        );
+    }
+
+    /// Runs `extract` on one Python file and one `_default.ftl` and returns its result.
+    fn extract_result(code: &str, ftl: &str) -> Result<ExtractionStatistics> {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(locales_path.join("en")).unwrap();
+        fs::write(code_path.join("app.py"), code).unwrap();
+        fs::write(locales_path.join("en").join("_default.ftl"), ftl).unwrap();
+        extract(config(code_path, locales_path))
+    }
+
+    /// When a stored key is replaced decides whether a reference to it still resolves: a key
+    /// whose `_path` changed is gone before any message is walked, a key whose variables
+    /// changed only after every key found in code has been walked, and before the messages
+    /// kept by an `ignore stale` marker are.
+    #[test]
+    fn test_extract_resolves_references_to_replaced_keys_in_order() {
+        let moved = extract_result(
+            "i18n.hello()\ni18n.moved(_path=\"other.ftl\")\n",
+            "hello = Hello { moved }\nmoved = Moved\n",
+        );
+        assert_eq!(
+            moved.unwrap_err().to_string(),
+            "Message `hello` in _default.ftl references unknown message `moved`"
+        );
+
+        let changed = extract_result(
+            "i18n.hello()\ni18n.changed(count=1)\n",
+            "hello = Hello { changed }\nchanged = Changed\n",
+        )
+        .unwrap();
+        assert_eq!(changed.ftl_keys_updated["en"], 1);
+        assert_eq!(changed.ftl_keys_commented["en"], 1);
+
+        let kept = extract_result(
+            "i18n.changed(count=1)\n",
+            "# ftl-extract: ignore stale\nkept = Kept { changed }\nchanged = Changed\n",
+        );
+        assert_eq!(
+            kept.unwrap_err().to_string(),
+            "Message `kept` in _default.ftl references unknown message `changed`"
         );
     }
 

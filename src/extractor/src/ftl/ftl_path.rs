@@ -5,7 +5,6 @@
 //! symlinked directory would make `ftl extract` write outside the locale directory (CWE-22,
 //! CWE-59), and a key with a line break would write any text into the file.
 
-use std::io;
 use std::path::{Component, Path};
 
 /// Why the `_path=` of a call is refused, or `None` when it names a file inside the locale
@@ -84,9 +83,9 @@ pub(crate) fn check_write_path(lang_dir: &Path, path: &Path) -> Result<(), Strin
                 ));
             }
             Ok(_) => {}
-            // Nothing below a missing directory exists yet, so there is no link to follow.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(err) => return Err(format!("{}: {err}", current.display())),
+            // A missing entry, or one under a file (`ENOTDIR` on Unix), has nothing below it to
+            // follow: the write itself then fails with the real error, as before.
+            Err(_) => break,
         }
     }
     Ok(())

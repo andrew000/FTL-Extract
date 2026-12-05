@@ -18,6 +18,7 @@ pub use references::check_references_with_cache;
 pub use stale::check_stale;
 pub use stale::check_stale_with_cache;
 pub use syntax::check_syntax;
+pub use syntax::check_syntax_of_locales_with_cache;
 pub use syntax::check_syntax_with_cache;
 pub use untranslated::check_untranslated;
 pub use untranslated::check_untranslated_with_cache;

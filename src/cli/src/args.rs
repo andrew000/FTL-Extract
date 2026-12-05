@@ -65,7 +65,7 @@ pub(crate) enum Commands {
 
         /// Append attributes to ignore
         #[arg(short = 'I', long, default_values_t = Vec::<String>::new())]
-        append_ignore_attributes: Vec<String>,
+        ignore_attributes_append: Vec<String>,
 
         /// Ignore kwargs, like `when` from `aiogram_dialog.I18nFormat(..., when=...)`
         #[arg(long)]

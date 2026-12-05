@@ -79,7 +79,7 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 :   Method names that are not keys, such as `i18n.set_locale()`. Replaces the default list: `set_locale`,
     `use_locale`, `use_context`, `set_context`.
 
-`-I`, `--append-ignore-attributes <NAME>`
+`-I`, `--ignore-attributes-append <NAME>`
 :   Add a method name to ignore, e.g. `-I core` for `i18n.core.something()`.
 
 `--ignore-kwargs <NAME>`

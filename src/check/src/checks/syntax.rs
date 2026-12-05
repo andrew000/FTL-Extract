@@ -8,8 +8,20 @@ pub fn check_syntax(config: CheckSyntaxConfig) -> Result<CheckSyntaxResult> {
 }
 
 pub fn check_syntax_with_cache(cache: &CheckLocaleCache) -> Result<CheckSyntaxResult> {
+    Ok(check_syntax_of_locales_with_cache(
+        cache,
+        cache.checked_locales(),
+    ))
+}
+
+/// The syntax errors of `locales`, which must be loaded in `cache`; a locale that compares
+/// with others, such as the reference locale of `parity`, may be loaded without being checked.
+pub fn check_syntax_of_locales_with_cache(
+    cache: &CheckLocaleCache,
+    locales: &[String],
+) -> CheckSyntaxResult {
     let mut errors = Vec::new();
-    for locale in cache.checked_locales() {
+    for locale in locales {
         for file in cache.files(locale) {
             for error in &file.syntax_errors {
                 errors.push(SyntaxError {
@@ -31,10 +43,10 @@ pub fn check_syntax_with_cache(cache: &CheckLocaleCache) -> Result<CheckSyntaxRe
             .then_with(|| a.column.cmp(&b.column))
     });
 
-    Ok(CheckSyntaxResult {
-        checked_locales: cache.checked_locales().to_vec(),
+    CheckSyntaxResult {
+        checked_locales: locales.to_vec(),
         errors,
-    })
+    }
 }
 
 #[cfg(test)]

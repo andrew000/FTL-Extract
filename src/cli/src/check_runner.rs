@@ -4,9 +4,9 @@ use check::{
     CheckCodeConfig, CheckLocaleCache, CheckResult, CodeExtractionError, Diagnostic,
     DiagnosticKind, Severity, SeverityOverrides, check_duplicates_with_cache,
     check_kwargs_with_cache, check_missing_with_cache, check_parity_with_cache,
-    check_references_with_cache, check_stale_with_cache, check_syntax_with_cache,
-    check_untranslated_with_cache, check_variables_with_cache, code_extraction_errors,
-    extract_check_code, validate_check_locales,
+    check_references_with_cache, check_stale_with_cache, check_syntax_of_locales_with_cache,
+    check_syntax_with_cache, check_untranslated_with_cache, check_variables_with_cache,
+    code_extraction_errors, extract_check_code, validate_check_locales,
 };
 use extractor::ftl::diagnostics::ExtractedCode;
 use extractor::ftl::utils::FastHashSet;
@@ -234,6 +234,33 @@ where
                     &config,
                     std::slice::from_ref(reference),
                 )?;
+                // Both checks read every message of the reference and the checked locales, so a
+                // file that does not parse would be compared in part. Its syntax errors are
+                // reported instead, as the `syntax` check would, and stop the run as they do.
+                let mut locales = vec![reference.clone()];
+                locales.extend(
+                    cache
+                        .checked_locales()
+                        .iter()
+                        .filter(|locale| *locale != reference)
+                        .cloned(),
+                );
+                let syntax = CheckResult::from(check_syntax_of_locales_with_cache(cache, &locales));
+                if !syntax.diagnostics.is_empty() {
+                    let new_errors = syntax
+                        .diagnostics
+                        .into_iter()
+                        .filter(|diagnostic| !result.diagnostics.contains(diagnostic))
+                        .collect();
+                    extend_check_result(
+                        &mut result,
+                        CheckResult {
+                            checked_kinds: vec![DiagnosticKind::Syntax],
+                            diagnostics: new_errors,
+                        },
+                    );
+                    break;
+                }
                 let checked = if check == ResolvedCheckKind::Parity {
                     check_parity_with_cache(cache, reference)
                 } else {

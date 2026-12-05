@@ -23,7 +23,7 @@ use extractor::ftl::consts::{
 };
 use extractor::ftl::ftl_extractor::{ExtractConfig, extract};
 use extractor::ftl::utils::FastHashSet;
-use log::{error, info};
+use log::{error, info, warn};
 use mimalloc::MiMalloc;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -55,7 +55,15 @@ fn main() -> ExitCode {
         None
     } else {
         match load_pyproject_config(cli.config) {
-            Ok(config) => config,
+            Ok(config) => {
+                for key in config
+                    .iter()
+                    .flat_map(|loaded| loaded.config.unknown_keys())
+                {
+                    warn!(target: "cli", "Unknown key `{key}` in pyproject.toml is ignored");
+                }
+                config
+            }
             Err(e) => {
                 error!(target: "cli", "Error loading config: {}", e);
                 return ExitCode::from(1);
@@ -82,7 +90,7 @@ fn main() -> ExitCode {
             exclude_dirs,
             exclude_dirs_append,
             ignore_attributes,
-            append_ignore_attributes,
+            ignore_attributes_append,
             ignore_kwargs,
             default_ftl_file,
             comment_keys_mode,
@@ -174,7 +182,7 @@ fn main() -> ExitCode {
                     DEFAULT_IGNORE_ATTRIBUTES.iter().cloned().collect(),
                 ));
             ignore_attributes_set.extend(cli_or_config_vec(
-                append_ignore_attributes,
+                ignore_attributes_append,
                 pyproject.ignore_attributes_append,
                 Vec::new(),
             ));

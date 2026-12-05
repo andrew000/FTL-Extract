@@ -94,7 +94,12 @@ warn[variables]: key `hello` in locale `uk` has other variables than in referenc
 `variables` counts the variables of the message's attributes and of the messages and terms it references, so a
 translation may move a variable into a term. Messages only one of the two locales has are left to `parity`. Both
 checks are warnings by default: Fluent can fall back to another locale, so a gap is not a crash. Opt a message out with
-[`# ftl-extract: ignore parity`](../concepts/ignore-markers.md) or `ignore variables`.
+[`# ftl-extract: ignore parity`](../concepts/ignore-markers.md) or `ignore variables`, on the message in either
+locale: a marker on the reference message covers every translation of it.
+
+Before comparing, both checks look for syntax errors in the reference and the checked locales, since a file that
+does not parse would be compared in part. Errors found there are reported as `syntax` and stop the run, as the
+`syntax` check does, even when the reference locale is left out by `-l`.
 
 ## Severities
 

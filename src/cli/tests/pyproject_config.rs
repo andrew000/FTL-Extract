@@ -6,6 +6,14 @@ fn ftl() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ftl"))
 }
 
+/// `ftl` run inside `temp`, so neither the `pyproject.toml` of this repository nor the cache
+/// next to it is picked up.
+fn ftl_in(temp: &TempDir) -> Command {
+    let mut command = ftl();
+    command.current_dir(temp.path());
+    command
+}
+
 fn write(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -111,6 +119,67 @@ line-endings = "lf"
         .unwrap();
         assert!(content.contains("hello = hello"));
         assert!(content.contains("{ $name }"));
+    }
+}
+
+/// A project whose `pyproject.toml` holds `extra` in its extract section; returns `ftl extract`
+/// run from a subdirectory with `args`, and whether the default cache appeared next to
+/// `pyproject.toml`.
+fn extract_cache_run(extra: &str, args: &[&str]) -> (Output, bool) {
+    let temp = TempDir::new().unwrap();
+    write(&temp.path().join("code/app.py"), r#"i18n.get("hello")"#);
+    write(
+        &pyproject(&temp),
+        &format!(
+            "[tool.ftl-extract.extract]\ncode-path = \"code\"\nlocales-path = \"locales\"\nlanguages = [\"en\"]\n{extra}\n"
+        ),
+    );
+    let subdir = temp.path().join("code");
+    let output = ftl()
+        .current_dir(&subdir)
+        .arg("extract")
+        .args(args)
+        .output()
+        .unwrap();
+    let cache_dir = temp.path().join(".ftl-extract-cache");
+    if cache_dir.exists() {
+        assert_eq!(
+            std::fs::read_to_string(cache_dir.join(".gitignore")).unwrap(),
+            "# Created by ftl-extract.\n*\n"
+        );
+    }
+    assert!(!subdir.join(".ftl-extract-cache").exists());
+    (output, cache_dir.exists())
+}
+
+#[test]
+fn extract_caches_next_to_pyproject_by_default() {
+    let (output, cached) = extract_cache_run("", &[]);
+    assert_success(&output);
+    assert!(cached);
+}
+
+#[test]
+fn extract_cache_can_be_turned_off() {
+    let (output, cached) = extract_cache_run("", &["--no-cache"]);
+    assert_success(&output);
+    assert!(!cached);
+
+    let (output, cached) = extract_cache_run("cache = false", &[]);
+    assert_success(&output);
+    assert!(!cached);
+
+    let (output, cached) = extract_cache_run("cache = false", &["--cache"]);
+    assert_success(&output);
+    assert!(cached);
+}
+
+#[test]
+fn extract_no_cache_conflicts_with_cache_flags() {
+    for flag in ["--cache", "--clear-cache"] {
+        let (output, cached) = extract_cache_run("", &["--no-cache", flag]);
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(!cached);
     }
 }
 
@@ -265,7 +334,7 @@ fn check_untranslated_defaults_to_all_locales_from_cli() {
         "hello = hello\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -402,7 +471,7 @@ fn check_missing_requires_code_path() {
         "hello = Hello\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -461,7 +530,7 @@ fn check_stale_requires_code_path() {
         "hello = Hello\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -524,7 +593,7 @@ fn check_kwargs_requires_code_path() {
         "hello = Hello { $name }\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -600,7 +669,7 @@ fn check_all_shortcut_runs_every_check() {
         "hello = Hello { $name }\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--code-path")
@@ -626,7 +695,7 @@ fn check_all_stops_after_syntax_errors() {
         "valid = Valid\nbroken = {\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -696,7 +765,7 @@ fn custom_checks_move_syntax_first_from_cli() {
         "valid = Valid\nbroken = {\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -775,7 +844,7 @@ fn check_all_with_valid_syntax_runs_remaining_checks() {
         "hello = Hello { $name }\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--code-path")
@@ -882,7 +951,7 @@ fn extract_refuses_to_write_when_python_file_is_broken() {
     write(&temp.path().join("code/broken.py"), "i18n.get(\"old\"\n");
     write(&temp.path().join("locales/en/_default.ftl"), "old = Old\n");
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -907,7 +976,7 @@ fn extract_allow_parse_errors_flag_continues_past_broken_files() {
     write(&temp.path().join("code/good.py"), r#"i18n.get("hello")"#);
     write(&temp.path().join("code/broken.py"), "i18n.get(");
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -991,7 +1060,7 @@ fn check_reports_python_parse_errors_as_extraction_diagnostics() {
         "hello = Hello\nold = Old\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--code-path")
@@ -1027,7 +1096,7 @@ fn extract_conflicting_paths_exit_with_both_call_sites() {
         "\n\ni18n.get(\"hello\", _path=\"two.ftl\")\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -1052,7 +1121,7 @@ fn extract_reports_dangling_ftl_reference_instead_of_panicking() {
         "hello = Hello { missing-message }\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -1079,7 +1148,7 @@ fn extract_aborts_when_a_key_is_defined_twice_in_one_locale() {
     write(&temp.path().join("locales/en/_default.ftl"), "dup = One\n");
     write(&temp.path().join("locales/en/other.ftl"), "dup = Two\n");
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -1125,7 +1194,7 @@ fn stale_only_project() -> TempDir {
 }
 
 fn check_stale(temp: &TempDir) -> Command {
-    let mut command = ftl();
+    let mut command = ftl_in(temp);
     command
         .arg("check")
         .arg(temp.path().join("locales"))
@@ -1245,7 +1314,7 @@ fn syntax_errors_still_stop_the_run_when_downgraded_to_warnings() {
         "valid = Valid\nbroken = {\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--check")
@@ -1278,7 +1347,7 @@ fn check_json_reports_kwargs_conflict_with_both_call_sites() {
         "order = Order { $a } { $b }\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("check")
         .arg(temp.path().join("locales"))
         .arg("--code-path")
@@ -1327,7 +1396,7 @@ fn extract_rejects_the_removed_comment_junks_flag() {
     let temp = TempDir::new().unwrap();
     write(&temp.path().join("code/app.py"), r#"i18n.get("hello")"#);
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))
@@ -1392,7 +1461,7 @@ fn extract_reports_ftl_syntax_errors_with_file_and_position() {
         "hello = Hello\n\nbroken = {\n    Text\n",
     );
 
-    let output = ftl()
+    let output = ftl_in(&temp)
         .arg("extract")
         .arg(temp.path().join("code"))
         .arg(temp.path().join("locales"))

@@ -106,14 +106,19 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
     ```
 
 `--cache`
-:   Reuse the keys found in a Python file while its metadata and the extractor options are unchanged. The cache is
-    stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` under the current directory, so run `ftl` from the
-    same directory to reuse it. Files that fail to parse are never cached.
+:   On by default. Reuse the keys found in a Python file while its metadata and the extractor options are
+    unchanged. The cache is stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` next to `pyproject.toml`,
+    or under the current directory when there is none. That directory gets a `.gitignore` of its own, so the cache
+    is never committed. Files that fail to parse are never cached. The flag overrides `cache = false` in
+    `pyproject.toml`.
 
     A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes
     and modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode`
     and `line-endings`) changed since. A locale that a run changed, or would change in a dry run, is read again on
     the next run.
+
+`--no-cache`
+:   Neither read nor write the cache. Cannot be combined with `--cache`, `--cache-path` or `--clear-cache`.
 
 `--cache-path <PATH>`
 :   A directory or file for the cache. Enables the cache. In `pyproject.toml` a relative path is resolved from the

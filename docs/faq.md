@@ -51,8 +51,9 @@ the file, exclude it with `-E`, or pass `--allow-parse-errors` to skip it with a
 
 ## Does the cache need to be committed?
 
-No. Add `.ftl-extract-cache/` to `.gitignore`. The cache file is named after the FTL-Extract version, so upgrading
-starts a new one.
+No. The default `.ftl-extract-cache/` directory holds a `.gitignore` that ignores everything in it, so git skips it
+without an entry of yours. A `cache-path` of your own needs one. The cache file is named after the FTL-Extract
+version, so upgrading starts a new one.
 
 ## How do I see what `ftl extract` is doing?
 

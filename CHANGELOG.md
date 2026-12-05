@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Behavior changes
+
+- The cache is on by default for `ftl extract` and the code-aware `ftl check` checks. Turn it off with `--no-cache`
+  or `cache = false` in `pyproject.toml`; `--cache` overrides `cache = false`.
+- Without `cache-path`, the cache goes to `.ftl-extract-cache/` next to `pyproject.toml` instead of the current
+  directory, so running `ftl` from a subdirectory reuses it. Without `pyproject.toml` it stays in the current
+  directory. The directory gets a `.gitignore` that ignores everything in it.
+
 ### Performance
 
 `ftl extract` is faster again, most of all on projects where few modules call i18n. A project with 20 modules that

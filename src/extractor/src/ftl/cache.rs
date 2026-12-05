@@ -1,4 +1,5 @@
 use crate::ftl::code_extractor::kwargs_from_key;
+use crate::ftl::consts::DEFAULT_CACHE_DIR;
 use crate::ftl::diagnostics::CodeLocation;
 use crate::ftl::matcher::{FluentEntry, FluentKey, code_message};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
@@ -196,7 +197,22 @@ pub(super) fn cache_file_path(cache_path: Option<&Path>) -> PathBuf {
             path.join(file_name)
         }
     } else {
-        PathBuf::from(".ftl-extract-cache").join(file_name)
+        PathBuf::from(DEFAULT_CACHE_DIR).join(file_name)
+    }
+}
+
+/// Gives a cache directory named like the default one a `.gitignore` that ignores everything
+/// in it, as pytest does for `.pytest_cache`, so the cache is never committed by accident. A
+/// directory or file with another name is left alone.
+fn ignore_default_cache_dir(dir: &Path) {
+    if dir.file_name() != Some(std::ffi::OsStr::new(DEFAULT_CACHE_DIR)) {
+        return;
+    }
+    let gitignore = dir.join(".gitignore");
+    if !gitignore.exists()
+        && let Err(err) = fs::write(&gitignore, "# Created by ftl-extract.\n*\n")
+    {
+        error!(target: "extractor:code", "Failed to write {}: {}", gitignore.display(), err);
     }
 }
 
@@ -250,6 +266,9 @@ pub(super) fn save_cache(path: &Path, cache: &CacheFile) {
     {
         error!(target: "extractor:code", "Failed to create cache directory {}: {}", parent.display(), err);
         return;
+    }
+    if let Some(parent) = path.parent() {
+        ignore_default_cache_dir(parent);
     }
 
     let config = bincode_next::config::standard();

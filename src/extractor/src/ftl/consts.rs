@@ -5,6 +5,9 @@ pub const I18N_LITERAL: &str = "i18n";
 pub const GET_LITERAL: &str = "get";
 pub const PATH_LITERAL: &str = "_path";
 pub const DEFAULT_FTL_FILENAME: &str = "_default.ftl";
+/// The directory the cache goes to when no path is given: next to `pyproject.toml`, or in
+/// the current directory without one.
+pub const DEFAULT_CACHE_DIR: &str = ".ftl-extract-cache";
 
 pub static DEFAULT_I18N_KEYS: LazyLock<FastHashSet<String>> = LazyLock::new(|| {
     FastHashSet::from_iter([

@@ -10,7 +10,7 @@ pub use fluent_variables::{
     CollectedVariables, FluentEntries, UnknownReference, VariableOptions, message_variables,
     term_variables,
 };
-pub use ftl_files::{FtlWalk, ftl_files};
+pub use ftl_files::{FtlWalk, ftl_file_entries, ftl_files};
 pub use hash::{FastHashMap, FastHashSet};
 pub use ignore_marker::IgnoreMarker;
 pub use line_index::{LineIndex, line_column};

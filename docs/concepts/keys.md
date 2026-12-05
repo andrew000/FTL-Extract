@@ -19,6 +19,9 @@ An attribute chain is joined with `-`. Underscores are kept as they are, so `i18
 `profile_title`, not `profile-title`. Write the key with `i18n.get("profile-title")` if it contains a dash inside one
 segment.
 
+A key must be a Fluent identifier: a Latin letter, then Latin letters, digits, `-` and `_`. `i18n.get("two words")`
+or `i18n.привіт()` is an `invalid-key` error, and `ftl extract` writes nothing.
+
 ## Keys built with f-strings
 
 An f-string passed to `i18n.get()` or to a call of an i18n name (`i18n(...)`, `L(...)`) is a pattern: its text, with

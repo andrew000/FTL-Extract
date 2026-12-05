@@ -11,6 +11,7 @@ use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic, KeyPattern};
 use crate::ftl::ftl_importer::{
     DuplicateKey, ImportResult, Originals, import_ftl_paths, locale_ftl_files,
 };
+use crate::ftl::ftl_path;
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
 use crate::ftl::process::kwargs_extractor::{extract_kwargs_without, simple_message_variables};
@@ -733,6 +734,37 @@ fn write_results(
         }
     }
 
+    // Every target is checked before any file is written, `--dry-run` included, so a bad one
+    // leaves the locale as it was.
+    // Keys from the extraction cache skip the matcher, so their names are checked here too.
+    let mut unsafe_paths = sorted_fluent_keys
+        .iter()
+        .flat_map(|(path, keys)| {
+            let path_error = ftl_path::check_write_path(lang_dir, path).err();
+            let key_errors = keys
+                .iter()
+                .filter(|key| {
+                    matches!(key.entry.as_ref(), FluentEntry::Message(_))
+                        && !ftl_path::is_fluent_identifier(&key.key)
+                })
+                .map(move |key| {
+                    format!(
+                        "{}: refusing to write the key {:?}",
+                        path.display(),
+                        key.key
+                    )
+                });
+            path_error.into_iter().chain(key_errors)
+        })
+        .collect::<Vec<_>>();
+    if !unsafe_paths.is_empty() {
+        unsafe_paths.sort_unstable();
+        bail!(
+            "Refusing to write .ftl files for locale `{lang}`, none of its files were written:\n  - {}",
+            unsafe_paths.join("\n  - ")
+        );
+    }
+
     let stored_keys_count = std::sync::atomic::AtomicUsize::new(0);
 
     // Every file is attempted even if one fails, so the error lists all of them at once.
@@ -1231,7 +1263,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert_eq!(first_stats.ftl_keys_added["en"], 2);
         assert!(
             cache_path
-                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
 
@@ -1438,7 +1470,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert!(extract(cfg).is_err());
         assert!(
             cache_path
-                .join(format!("extract-{}-v6.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v7.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
     }
@@ -2240,10 +2272,6 @@ i18n.get("nested", _path="pages/main.ftl")
         extract(config(code_path, locales_path))
     }
 
-    /// When a stored key is replaced decides whether a reference to it still resolves: a key
-    /// whose `_path` changed is gone before any message is walked, a key whose variables
-    /// changed only after every key found in code has been walked, and before the messages
-    /// kept by an `ignore stale` marker are.
     /// A locale `en` with `status-ok` (which references `brand`) and `old` in `_default.ftl`, and
     /// `status-other` in `pages/main.ftl`; returns the directory, the code and locales paths.
     fn f_string_fixture(code: &str) -> (TempDir, PathBuf, PathBuf) {
@@ -2344,6 +2372,103 @@ i18n.get("nested", _path="pages/main.ftl")
         assert!(page.contains("# gone = Gone"), "{page}");
     }
 
+    /// A locale `en` with `hello` in `_default.ftl` and a directory `outside` next to the locales;
+    /// returns the directory, the code and locales paths.
+    fn traversal_fixture(code: &str) -> (TempDir, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(locales_path.join("en")).unwrap();
+        fs::create_dir_all(temp.path().join("outside")).unwrap();
+        fs::write(code_path.join("app.py"), code).unwrap();
+        fs::write(
+            locales_path.join("en").join(DEFAULT_FTL_FILENAME),
+            "hello = Hello\n",
+        )
+        .unwrap();
+        (temp, code_path, locales_path)
+    }
+
+    /// Every file under `dir`, relative to it.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(&current).unwrap() {
+                let entry = entry.unwrap();
+                let file_type = entry.file_type().unwrap();
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                } else if file_type.is_file() {
+                    files.push(entry.path().strip_prefix(dir).unwrap().to_path_buf());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn test_extract_writes_nothing_for_a_path_out_of_the_locale() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"new-key\")\n\
+             i18n.get(\"escape\", _path=\"../../outside/escape.ftl\")\n",
+        );
+        let before = files_under(temp.path());
+
+        let error = extract(config(code_path, locales_path))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("[invalid-path]"), "{error}");
+        assert!(error.contains("no .ftl files were written"), "{error}");
+        assert_eq!(files_under(temp.path()), before);
+    }
+
+    #[test]
+    fn test_extract_writes_nothing_for_a_key_that_is_not_an_identifier() {
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"a\\nb = injected\")\n");
+        let default_path = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+
+        let error = extract(config(code_path, locales_path))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("[invalid-key]"), "{error}");
+        assert_eq!(fs::read_to_string(default_path).unwrap(), "hello = Hello\n");
+        drop(temp);
+    }
+
+    #[test]
+    fn test_extract_refuses_to_write_through_a_linked_directory() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"new-key\")\n\
+             i18n.get(\"escape\", _path=\"link/escape.ftl\")\n",
+        );
+        let outside = temp.path().join("outside");
+        crate::ftl::ftl_path::link_dir(&outside, &locales_path.join("en").join("link"));
+        let default_path = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+
+        let mut cfg = config(code_path.clone(), locales_path.clone());
+        cfg.dry_run = true;
+        let error = extract(cfg).unwrap_err().to_string();
+        assert!(error.contains("through the link"), "{error}");
+
+        let error = extract(config(code_path, locales_path))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("none of its files were written"), "{error}");
+        assert!(files_under(&outside).is_empty());
+        // `new-key` would go to a safe file, but nothing is written once one target is refused.
+        assert_eq!(fs::read_to_string(default_path).unwrap(), "hello = Hello\n");
+    }
+
+    /// When a stored key is replaced decides whether a reference to it still resolves: a key
+    /// whose `_path` changed is gone before any message is walked, a key whose variables
+    /// changed only after every key found in code has been walked, and before the messages
+    /// kept by an `ignore stale` marker are.
     #[test]
     fn test_extract_resolves_references_to_replaced_keys_in_order() {
         let moved = extract_result(

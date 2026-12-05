@@ -73,6 +73,10 @@ pub enum ExtractionDiagnosticKind {
     KeyPathConflict,
     /// The same key is used with different keyword arguments.
     KeyMessageConflict,
+    /// A `_path=` that does not name a `.ftl` file inside the locale directory (CWE-22).
+    InvalidPath,
+    /// A key that is not a Fluent identifier, so it cannot be written to a `.ftl` file as it is.
+    InvalidKey,
     /// A Python file could not be parsed.
     ParseError,
     /// A Python file could not be opened or mapped into memory.
@@ -86,6 +90,8 @@ impl ExtractionDiagnosticKind {
         match self {
             Self::KeyPathConflict => "key-path-conflict",
             Self::KeyMessageConflict => "key-message-conflict",
+            Self::InvalidPath => "invalid-path",
+            Self::InvalidKey => "invalid-key",
             Self::ParseError => "parse-error",
             Self::ReadError => "read-error",
             Self::InvalidUtf8 => "invalid-utf8",
@@ -217,6 +223,8 @@ mod tests {
         for kind in [
             ExtractionDiagnosticKind::KeyPathConflict,
             ExtractionDiagnosticKind::KeyMessageConflict,
+            ExtractionDiagnosticKind::InvalidPath,
+            ExtractionDiagnosticKind::InvalidKey,
         ] {
             assert!(!kind.is_file_error(), "{}", kind.as_str());
         }
@@ -234,6 +242,8 @@ mod tests {
         let names = [
             ExtractionDiagnosticKind::KeyPathConflict,
             ExtractionDiagnosticKind::KeyMessageConflict,
+            ExtractionDiagnosticKind::InvalidPath,
+            ExtractionDiagnosticKind::InvalidKey,
             ExtractionDiagnosticKind::ParseError,
             ExtractionDiagnosticKind::ReadError,
             ExtractionDiagnosticKind::InvalidUtf8,
@@ -244,6 +254,8 @@ mod tests {
             [
                 "key-path-conflict",
                 "key-message-conflict",
+                "invalid-path",
+                "invalid-key",
                 "parse-error",
                 "read-error",
                 "invalid-utf8"

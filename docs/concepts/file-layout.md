@@ -18,6 +18,23 @@ LazyProxy("button-help", _path="buttons.ftl")     # en/buttons.ftl
 A `_path` without an extension is a directory, and the key goes to its default file. `_path` must be a string
 literal; it is never treated as a Fluent variable.
 
+`_path` must stay inside the locale directory and name a `.ftl` file or a directory. `ftl extract` refuses, before it
+writes anything, a `_path` that:
+
+- goes up with `..`, or is absolute (`/x.ftl`, `C:/x.ftl`);
+- contains `:`, a control character, or a name ending in `.` or a space;
+- has another extension than `.ftl`, such as `_path="notes.txt"`.
+
+```
+- [invalid-path] Fluent key "x" has _path="../x.ftl", which goes up with `..`; it must name a .ftl file inside the locale directory (app/a.py:1:1)
+```
+
+`ftl check` reports the same call as an `extraction` error. `ftl extract` also does not write through a symlink or
+junction inside the locale directory; the locale directory itself may be a link.
+
+A key must be a Fluent identifier: a Latin letter, then Latin letters, digits, `-` and `_`. Any other key, such as
+`i18n.get("two words")`, is an `invalid-key` error.
+
 At runtime `_path` is still passed to the call like any other keyword argument, so make sure your i18n library
 tolerates it.
 

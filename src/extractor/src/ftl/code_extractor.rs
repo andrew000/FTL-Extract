@@ -468,7 +468,7 @@ pub(crate) fn extract_fluent_keys(
         &ignore_attributes,
         &ignore_kwargs,
         default_ftl_file,
-        cache.as_ref().map(|(_, cache)| cache),
+        &|| cache.as_ref().map(|(_, cache)| cache),
     )?;
     if let Some((cache_file_path, cache)) = &mut cache
         && apply_cache_updates(cache, cache_updates)
@@ -520,10 +520,11 @@ pub(super) fn apply_cache_updates(cache: &mut CacheFile, updates: Vec<CacheUpdat
     changed
 }
 
-/// Scans the code tree with an already loaded cache, which is only read: the updates for it
-/// are returned, so the caller decides when the cache is written.
+/// Scans the code tree with the cache, which is only read: the updates for it are returned, so
+/// the caller decides when the cache is written. `cache` is asked for once the files are
+/// listed, so the cache can still be loading while the tree is walked.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn extract_fluent_keys_with_cache(
+pub(super) fn extract_fluent_keys_with_cache<'c>(
     path: &Path,
     i18n_keys: &FastHashSet<String>,
     i18n_keys_prefix: &FastHashSet<String>,
@@ -531,10 +532,11 @@ pub(super) fn extract_fluent_keys_with_cache(
     ignore_attributes: &FastHashSet<String>,
     ignore_kwargs: &FastHashSet<String>,
     default_ftl_file: &Path,
-    cache: Option<&CacheFile>,
+    cache: &(dyn Fn() -> Option<&'c CacheFile> + Sync),
 ) -> Result<(CodeExtraction, Vec<CacheUpdate>)> {
     let exclude_matcher = build_exclude_matcher(path, exclude_dirs)?;
     let py_files = find_py_files(path, &exclude_matcher);
+    let cache = cache();
     let py_files_with_keys = AtomicUsize::new(0);
     let parse_options = ParseOptions {
         i18n_keys,

@@ -27,8 +27,10 @@ in 10 locales go from 9.7 to 7.4 ms. Where the time went:
   `.ftl` files the same way.
 - With `--cache`, a locale is not read at all when the last run left it unchanged and neither its `.ftl` files nor
   the keys found in code changed since. A project with 100 modules and 2000 keys in 5 locales goes from 7.9 to
-  2.6 ms with `--cache` when nothing changed; a run whose code asks for a new key takes as long as before. A locale
-  is skipped from the run after one that found nothing to do in it.
+  2.2 ms with `--cache` when nothing changed, and from 7.8 to 7.3 ms when the code asks for a new key. A locale is
+  skipped from the run after one that found nothing to do in it.
+- With `--cache`, the cache file is read while the code and the locales are listed, instead of before, and the keys
+  of an unchanged Python file are rebuilt from it with their paths shared instead of copied for every key.
   The cache schema is now `v5`, so the first run after the upgrade starts from an empty cache.
 
 ### Internal

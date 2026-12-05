@@ -70,7 +70,8 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 
 `-e`, `--exclude-dirs <GLOB>`
 :   Paths to skip. Replaces the default list: `**/.venv/**`, `**/venv/**`, `**/.git/**`, `**/__pycache__/**`,
-    `**/.pytest_cache/**`. Files ignored by `.gitignore` are always skipped.
+    `**/.pytest_cache/**`. Files ignored by a `.gitignore` inside the code path are always skipped; one above it is
+    not read. See [Which files are scanned](../concepts/keys.md#which-files-are-scanned).
 
 `-E`, `--exclude-dirs-append <GLOB>`
 :   Add a path to skip, e.g. `-E './tests/*'`.

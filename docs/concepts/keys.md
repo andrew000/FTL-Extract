@@ -77,6 +77,18 @@ Every `.py` file under the code path, except:
 
 - paths matching [exclude-dirs](../configuration.md#toolftl-extractextract) (`.venv`, `venv`, `.git`,
   `__pycache__` and `.pytest_cache` by default);
-- files ignored by `.gitignore`, even outside a Git repository.
+- files ignored by a `.gitignore` inside the code path, even outside a Git repository;
+- hidden directories: names starting with `.`, and on Windows those with the hidden attribute.
+
+Only `.gitignore` files inside the code path count. One above it, such as the repository's root `.gitignore` when
+the code path is `app`, is not read: add its patterns to `exclude-dirs-append` or to a `.gitignore` inside the code
+path.
 
 The code path can also be a single file.
+
+## Which `.ftl` files are read
+
+`ftl extract` and `ftl check` read every `.ftl` file under a locale directory, except hidden files and directories
+and those ignored by a `.gitignore` or `.ignore` file inside that locale directory. Ignore files above the locale directory are
+not read; when a directory has both, `.gitignore` wins. `ftl stub` reads every `.ftl` file under its path, hidden and ignored
+ones included.

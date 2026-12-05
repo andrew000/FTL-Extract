@@ -75,7 +75,7 @@ Default lists:
 
 `exclude-dirs`
 :   `**/.venv/**`, `**/venv/**`, `**/.git/**`, `**/__pycache__/**`, `**/.pytest_cache/**`. Files ignored by
-    `.gitignore` are skipped too.
+    a `.gitignore` inside the code path are skipped too; one above it is not read.
 
 `ignore-attributes`
 :   `set_locale`, `use_locale`, `use_context`, `set_context`

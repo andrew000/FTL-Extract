@@ -5,12 +5,10 @@
 //! with no blank line in between. Every line of that comment is parsed and the results are
 //! merged. Per line, after trimming and ASCII lowercasing:
 //!
-//! - a line that is exactly `ignore` is a legacy alias of `ignore untranslated`;
-//! - otherwise the line must contain `ftl-extract:`; what follows it is the directive, so
+//! - the line must contain `ftl-extract:`; what follows it is the directive, so
 //!   `Note: ftl-extract: ignore stale` is a marker too;
-//! - the directive `ignore-untranslated` is a legacy alias of `ignore untranslated`;
 //! - the directive must be `ignore`, alone or followed by whitespace and names separated by
-//!   commas or whitespace (`ignored`, `ignores` are not markers);
+//!   commas or whitespace (`ignored`, `ignores`, `ignore-untranslated` are not markers);
 //! - `all` ignores every check; any other word is a check name, kept as written (lowercased),
 //!   so each command decides which names mean something to it and ignores the rest;
 //! - `ignore` with no names at all means `all`.
@@ -46,13 +44,6 @@ impl IgnoreMarker {
         self.all |= other.all;
         self.names.extend(other.names);
     }
-
-    fn single(name: &str) -> Self {
-        Self {
-            all: false,
-            names: FastHashSet::from_iter([name.to_string()]),
-        }
-    }
 }
 
 /// Reads one comment line: `None` when it is not a marker (an ordinary comment, or `ftl-extract:`
@@ -61,16 +52,8 @@ fn parse_line(line: &str) -> Option<IgnoreMarker> {
     const PREFIX: &str = "ftl-extract:";
 
     let normalized = line.trim().to_ascii_lowercase();
-    if normalized == "ignore" {
-        return Some(IgnoreMarker::single("untranslated"));
-    }
-
     let position = normalized.find(PREFIX)?;
     let directive = normalized[position + PREFIX.len()..].trim();
-
-    if directive == "ignore-untranslated" {
-        return Some(IgnoreMarker::single("untranslated"));
-    }
 
     let names = directive.strip_prefix("ignore")?;
     if !names.is_empty() && !names.starts_with(char::is_whitespace) {
@@ -131,14 +114,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_spellings_ignore_untranslated_only() {
+    fn removed_spellings_are_not_markers() {
         for line in [
             "ftl-extract: ignore-untranslated",
             "FTL-Extract: Ignore-Untranslated",
             "ignore",
             "Note: ftl-extract: ignore-untranslated",
         ] {
-            assert_eq!(flags(&parse(&[line])), (false, true, false), "{line}");
+            assert_eq!(parse(&[line]), None, "{line}");
         }
     }
 

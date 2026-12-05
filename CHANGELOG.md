@@ -7,6 +7,10 @@
 - `ftl extract --cache` is gone: the cache is on by default, so the flag did nothing unless it overrode
   `cache = false` in `pyproject.toml`. It now fails with clap's `unexpected argument` error. `--no-cache`,
   `--cache-path` and `--clear-cache` stay; the last two still turn the cache on over `cache = false`.
+- The legacy ignore marker spellings are gone: `# ftl-extract: ignore-untranslated` and a comment line that is just
+  `ignore` no longer opt a message out of `ftl check --check untranslated`, so such messages are reported as
+  untranslated (a warning by default). Write `# ftl-extract: ignore untranslated` instead. `ftl extract` is not
+  affected: these spellings never covered `stale` or `kwargs`.
 
 ### Behavior changes
 

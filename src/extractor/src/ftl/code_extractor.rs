@@ -233,6 +233,11 @@ fn extract_from_file(
 
     let (keys, diagnostics) = parse_file(&file.path, file.size, options);
 
+    // Without a cache there is nothing to update, and converting the keys would only copy them.
+    if cache.is_none() {
+        return (keys, diagnostics, None);
+    }
+
     // A file with problems is never cached, so they are reported again on the next run.
     if !diagnostics.is_empty() {
         let update = cached_file
@@ -336,8 +341,15 @@ pub(crate) fn extract_fluent_keys(
                     updates.push(update);
                 }
 
-                for (key, fluent_key) in keys {
-                    merge_fluent_key(&mut acc, &mut diagnostics, key, fluent_key);
+                // The first file with keys on this thread hands its map over as it is, so its
+                // keys are not hashed and inserted a second time.
+                if acc.is_empty() {
+                    acc = keys;
+                } else {
+                    acc.reserve(keys.len());
+                    for (key, fluent_key) in keys {
+                        merge_fluent_key(&mut acc, &mut diagnostics, key, fluent_key);
+                    }
                 }
 
                 (acc, diagnostics, updates)
@@ -1069,10 +1081,11 @@ i18n.get("ok")
             modified_ns: super::file_modified_ns(&metadata),
         };
 
+        // Without a cache the keys are not converted for one.
         let (keys, diagnostics, update) = super::extract_from_file(&py_file, i18n_options(), None);
         assert!(keys.contains_key("hello"));
         assert!(diagnostics.is_empty());
-        assert!(matches!(update, Some(super::CacheUpdate::Upsert(_, _))));
+        assert!(update.is_none());
 
         let mut cache = super::CacheFile {
             schema_version: 1,
@@ -1086,6 +1099,7 @@ i18n.get("ok")
             ),
             files: FastHashMap::default(),
         };
+        let (_, _, update) = super::extract_from_file(&py_file, i18n_options(), Some(&cache));
         let Some(super::CacheUpdate::Upsert(cache_key, cached_file)) = update else {
             panic!("expected cache upsert")
         };

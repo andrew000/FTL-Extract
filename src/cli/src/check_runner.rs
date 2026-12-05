@@ -595,6 +595,7 @@ mod tests {
             extraction_calls += 1;
             Ok(ExtractedCode {
                 keys: Vec::new(),
+                patterns: Vec::new(),
                 diagnostics: vec![ExtractionDiagnostic {
                     kind: ExtractionDiagnosticKind::KeyPathConflict,
                     key: Some("hello".to_string()),

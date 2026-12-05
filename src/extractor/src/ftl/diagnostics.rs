@@ -16,6 +16,57 @@ impl fmt::Display for CodeLocation {
     }
 }
 
+/// A key the code builds at run time with an f-string, such as `i18n.get(f"status-{kind}")`:
+/// the literal text with a `*` for each placeholder (`status-*`). The stored messages it
+/// matches in its `.ftl` file count as used, like a key the code names.
+///
+/// Ordered by pattern, then file, then call site.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KeyPattern {
+    pub pattern: String,
+    /// The `.ftl` file, relative to the locale directory, like a key's `_path`.
+    pub ftl_path: PathBuf,
+    pub code_location: CodeLocation,
+}
+
+impl KeyPattern {
+    /// Whether the message `key` stored in `ftl_path` is one this pattern may build.
+    pub fn matches(&self, key: &str, ftl_path: &std::path::Path) -> bool {
+        self.ftl_path == ftl_path && pattern_matches(&self.pattern, key)
+    }
+}
+
+/// Whether `key` matches `pattern`, where each `*` stands for any text, empty included. A key
+/// cannot contain `*`, so every `*` in a pattern is a placeholder.
+pub fn pattern_matches(pattern: &str, key: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = key.strip_prefix(first) else {
+        return false;
+    };
+    let Some(mut last) = parts.next() else {
+        // No `*`: the whole key must be the pattern.
+        return rest.is_empty();
+    };
+    // Every part but the last is found as early as possible; the last must end the key.
+    for part in parts {
+        let Some(found) = rest.find(last) else {
+            return false;
+        };
+        rest = &rest[found + last.len()..];
+        last = part;
+    }
+    rest.ends_with(last)
+}
+
+/// Sorts `patterns` and keeps one per pattern and file: the first call site.
+pub(crate) fn dedup_patterns(patterns: &mut Vec<KeyPattern>) {
+    patterns.sort();
+    patterns.dedup_by(|later, first| {
+        later.pattern == first.pattern && later.ftl_path == first.ftl_path
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtractionDiagnosticKind {
     /// The same key is used with different `_path=` values.
@@ -93,6 +144,8 @@ pub struct ExtractedFluentKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedCode {
     pub keys: Vec<ExtractedFluentKey>,
+    /// Keys built with f-strings, sorted, one per pattern and file.
+    pub patterns: Vec<KeyPattern>,
     pub diagnostics: Vec<ExtractionDiagnostic>,
     pub py_files_count: usize,
 }
@@ -100,6 +153,44 @@ pub struct ExtractedCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pattern_matches() {
+        let cases = [
+            ("status-*", "status-ok", true),
+            ("status-*", "status-", true),
+            ("status-*", "status", false),
+            ("status-*", "other-ok", false),
+            ("menu-*-title", "menu-main-title", true),
+            ("menu-*-title", "menu--title", true),
+            ("menu-*-title", "menu-main-titles", false),
+            ("menu-*-title", "menu-title", false),
+            ("a-*-b-*-c", "a-x-b-y-c", true),
+            ("a-*-b-*-c", "a-x-b-c", false),
+            ("a-*-b-*", "a-1-b-2-b-3", true),
+            ("x-*-x", "x-x", false),
+            ("plain", "plain", true),
+            ("plain", "plains", false),
+        ];
+        for (pattern, key, expected) in cases {
+            assert_eq!(pattern_matches(pattern, key), expected, "{pattern} {key}");
+        }
+    }
+
+    #[test]
+    fn test_key_pattern_matches_only_in_its_file() {
+        let pattern = KeyPattern {
+            pattern: "status-*".to_string(),
+            ftl_path: PathBuf::from("_default.ftl"),
+            code_location: CodeLocation {
+                path: PathBuf::from("app.py"),
+                line: 1,
+                column: 1,
+            },
+        };
+        assert!(pattern.matches("status-ok", std::path::Path::new("_default.ftl")));
+        assert!(!pattern.matches("status-ok", std::path::Path::new("pages/main.ftl")));
+    }
 
     #[test]
     fn test_diagnostic_display_includes_kind_and_locations() {

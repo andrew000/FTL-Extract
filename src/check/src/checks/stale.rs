@@ -3,7 +3,7 @@ use crate::parser::CheckLocaleCache;
 use crate::types::{CheckStaleConfig, CheckStaleResult, StaleKey};
 use anyhow::Result;
 use common::{FastHashMap, FastHashSet, IgnoreMarker};
-use extractor::ftl::diagnostics::ExtractedCode;
+use extractor::ftl::diagnostics::{ExtractedCode, KeyPattern};
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Pattern, PatternElement};
 use std::path::Path;
 
@@ -16,11 +16,14 @@ pub fn check_stale_with_cache(
     extracted: &ExtractedCode,
 ) -> Result<CheckStaleResult> {
     // Borrowed, so a lookup needs no copy of the name or the path.
-    let used_keys = extracted
-        .keys
-        .iter()
-        .map(|key| (key.key.as_str(), key.ftl_path.as_path()))
-        .collect::<FastHashSet<_>>();
+    let used_keys = UsedKeys {
+        named: extracted
+            .keys
+            .iter()
+            .map(|key| (key.key.as_str(), key.ftl_path.as_path()))
+            .collect(),
+        patterns: &extracted.patterns,
+    };
 
     let mut stale_keys = Vec::new();
     for locale in cache.checked_locales() {
@@ -30,7 +33,7 @@ pub fn check_stale_with_cache(
         for file in files {
             for entry in file.messages() {
                 if entry.ignored.ignores("stale")
-                    || used_keys.contains(&(entry.key.as_str(), file.relative_to_locale.as_path()))
+                    || used_keys.contains(&entry.key, &file.relative_to_locale)
                     || referenced_messages.contains(entry.key.as_str())
                 {
                     continue;
@@ -65,6 +68,23 @@ pub fn check_stale_with_cache(
     })
 }
 
+/// The keys the code uses: those it names, by key and `.ftl` file, and those its f-string keys
+/// may build.
+struct UsedKeys<'a> {
+    named: FastHashSet<(&'a str, &'a Path)>,
+    patterns: &'a [KeyPattern],
+}
+
+impl UsedKeys<'_> {
+    fn contains(&self, key: &str, ftl_path: &Path) -> bool {
+        self.named.contains(&(key, ftl_path))
+            || self
+                .patterns
+                .iter()
+                .any(|pattern| pattern.matches(key, ftl_path))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ReferenceNode<'a> {
     Message(&'a str),
@@ -77,7 +97,7 @@ enum ReferenceNode<'a> {
 fn live_referenced_messages<'a>(
     cache: &'a CheckLocaleCache,
     locale: &str,
-    used_keys: &FastHashSet<(&str, &Path)>,
+    used_keys: &UsedKeys<'_>,
 ) -> FastHashSet<&'a str> {
     let mut graph: FastHashMap<ReferenceNode<'a>, Vec<ReferenceNode<'a>>> = FastHashMap::default();
     let mut roots = Vec::new();
@@ -89,8 +109,7 @@ fn live_referenced_messages<'a>(
                 Entry::Message(message) => {
                     let node = ReferenceNode::Message(message.id.name.as_str());
                     // Messages ignored for `stale` count as used, so what they reference stays live.
-                    if used_keys
-                        .contains(&(message.id.name.as_str(), file.relative_to_locale.as_path()))
+                    if used_keys.contains(&message.id.name, &file.relative_to_locale)
                         || IgnoreMarker::parse(message.comment.as_ref())
                             .is_some_and(|marker| marker.ignores("stale"))
                     {
@@ -236,6 +255,33 @@ mod tests {
             cache_path: None,
             clear_cache: false,
         }
+    }
+
+    #[test]
+    fn test_check_stale_accepts_keys_an_f_string_may_build_in_its_file() {
+        let temp = TempDir::new().unwrap();
+        write(
+            &temp.path().join("code/app.py"),
+            "i18n.get(f\"status-{kind}\")\n",
+        );
+        write(
+            &temp.path().join("locales/uk/_default.ftl"),
+            "status-ok = OK, { brand }\nbrand = Brand\nold = Old\n",
+        );
+        write(
+            &temp.path().join("locales/uk/pages/main.ftl"),
+            "status-other = Other\n",
+        );
+
+        let result = check_stale(config(&temp, vec!["uk".to_string()])).unwrap();
+
+        // `brand` is referenced by a matching message; `status-other` is in another file.
+        let stale = result
+            .stale_keys
+            .iter()
+            .map(|key| key.key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stale, ["old", "status-other"]);
     }
 
     #[test]

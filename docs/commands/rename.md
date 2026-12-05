@@ -1,0 +1,131 @@
+# `ftl rename`
+
+```
+ftl rename [OPTIONS] <OLD_KEY> <NEW_KEY>
+```
+
+Renames a message everywhere at once: the calls in the Python code, the message in every locale, and the
+`{ old-key }` references to it in other messages. Comments, attributes and the translation stay as they are.
+
+```shell
+ftl rename menu-title menu-header
+```
+
+```
+Rename statistics:
+  - Calls in code: 3
+  - Renamed in locales: en, uk
+  - References: 1
+  - Files changed: 4
+Run `ftl stub` if the project keeps a stub
+```
+
+Paths and the way code is scanned (`code-path`, `locales-path`, `i18n-keys`, `exclude-dirs`, `default-ftl-file`,
+`line-endings` and so on) are read from [`[tool.ftl-extract.extract]`](../configuration.md#toolftl-extractextract), so
+`ftl rename` finds the same calls `ftl extract` finds. Files are written right away; preview with `--dry-run --diff`.
+
+## What is rewritten
+
+Each call is rewritten in the form it was written in:
+
+| Before                          | `ftl rename menu-title menu-header` |
+|---------------------------------|-------------------------------------|
+| `i18n.get("menu-title")`        | `i18n.get("menu-header")`           |
+| `L('menu-title', n=1)`          | `L('menu-header', n=1)`             |
+| `i18n.menu.title()`             | `i18n.menu.header()`                |
+| `self.i18n.menu.title()`        | `self.i18n.menu.header()`           |
+
+A call through attributes keeps that form when the new key can be written as attributes: every segment between `-` is
+a Python name that is not a keyword, and the first one is not in `ignore-attributes`. `ftl rename menu-title main-menu`
+turns `i18n.menu.title()` into `i18n.main.menu()`. When the new key cannot be attributes, as `menu-2` or
+`menu-class`, the command stops, because rewriting it to `i18n.get("menu-2")` changes the style of the code. Allow
+that with `--rewrite-attribute-calls`, or for good in `pyproject.toml`:
+
+```toml
+[tool.ftl-extract.rename]
+rewrite-attribute-calls = true
+```
+
+In every locale the message keeps its place in its file. References are renamed in messages, terms and attributes of
+every file of the locale. A changed `.ftl` file is written the way `ftl extract` writes it, with the
+configured `line-endings`.
+
+## Moving to another file
+
+`--to` moves the message to another `.ftl` file of every locale, with or without a new name. The file is created when
+it does not exist, and the message is appended to its end:
+
+```shell
+ftl rename menu-title menu-title --to menu.ftl
+```
+
+The calls get `_path="menu.ftl"`, or have their `_path=` string changed. `--to` takes a path as `_path=` does,
+relative to the locale directory: `menu.ftl`, `pages/menu.ftl`, or a directory such as `pages`, which means
+`pages/_default.ftl` (the `default-ftl-file`). Calls without `_path=` already point to `default-ftl-file`, so moving
+there leaves them as they are. A file the move leaves with no messages, terms or comments is deleted;
+`--diff` shows it as a diff to `/dev/null`. The directory it was in is kept, even when empty.
+A locale whose file still holds a comment keeps it, so `ftl check --check parity` warns that the file exists only
+there.
+
+## When it refuses
+
+`ftl rename` checks everything before it writes anything. It stops, and changes no file, when:
+
+- a name is not a Fluent identifier, or is a term (`-brand`): only messages are renamed;
+- the new name is already used in code, or already defined in a locale;
+- the old name is neither used in code nor defined in any locale;
+- a Python file or a `.ftl` file of a renamed locale does not parse, or a call is an `invalid-key` or `invalid-path`
+  error;
+- a locale defines the old name more than once;
+- a call cannot be rewritten: its key is split across several string literals (`"menu-" "title"`), its `_path=` is
+  not a string literal while `--to` is given, or it goes through attributes and the new name cannot be attributes
+  (see above);
+- `--to` goes up out of the locale directory, has an empty or `.` segment (`./menu.ftl`), or is not a `.ftl` file;
+- the `--to` file exists but is not read: hidden, ignored by a `.gitignore` or `.ignore` file, or spelled in
+  another case on a case-insensitive disk. Writing it would drop what it holds.
+
+After rewriting, the code is scanned again to make sure the new key is found at the same calls, with the same
+keyword arguments and in the same file, and the locale files are parsed again.
+
+## F-string keys
+
+An [f-string key](../concepts/keys.md#keys-built-with-f-strings) is not rewritten: its text is a pattern, not the
+key. When the old name matches a pattern and the new one does not, the message would look unused afterwards, so
+`ftl rename` warns:
+
+```
+`status-ok` matches the f-string key `status-*` at /home/me/project/app/handlers.py:3:1, but `state-ok` in _default.ftl does not: unless code uses `state-ok`, `ftl extract` will comment it out
+```
+
+## After a rename
+
+The stub is not regenerated: run [`ftl stub`](stub.md) when the project keeps one. `ftl extract` has nothing left to
+change after a rename of every locale. With `-l`, the other locales keep the old name, so the next `ftl extract` adds
+the new key to them and comments the old one out.
+
+## Options
+
+`OLD_KEY`, `NEW_KEY`
+:   The message to rename and its new name. The same name twice needs `--to`.
+
+`--to <FILE>`
+:   Move the message to this `.ftl` file or directory of every locale. See [Moving to another file](#moving-to-another-file).
+
+`--code-path <PATH>`
+:   Python code to rewrite. Falls back to `code-path` from `[tool.ftl-extract.extract]`.
+
+`--locales-path <PATH>`
+:   Directory of the locale directories. Falls back to `locales-path` from `[tool.ftl-extract.extract]`.
+
+`-l`, `--language <CODE>`
+:   Rename only in this locale. Repeatable. Default: every locale directory, hidden ones excepted. An unknown locale exits
+    with `2`.
+
+`--rewrite-attribute-calls`
+:   Rewrite an attribute call to `i18n.get("new-key")` when the new key cannot be attributes.
+
+`--dry-run`
+:   Write nothing. Exits with `0`, whether or not files would change.
+
+`--diff`
+:   Print a unified diff of every Python and `.ftl` file that changes, or with `--dry-run` would change.

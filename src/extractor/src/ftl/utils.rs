@@ -23,23 +23,30 @@ pub struct FtlFileDiff {
     pub path: PathBuf,
     /// `None` for a new file.
     pub old: Option<String>,
-    pub new: String,
+    /// `None` for a deleted file.
+    pub new: Option<String>,
 }
 
 impl FtlFileDiff {
     /// A unified diff, as `git diff` prints it, with `display_path` in the `a/` and `b/`
-    /// headers; a new file is diffed against `/dev/null`.
+    /// headers; a new or deleted file is diffed against `/dev/null`.
     pub fn unified_diff(&self, display_path: &str) -> String {
         let old_header = match self.old {
             Some(_) => format!("a/{display_path}"),
             None => "/dev/null".to_string(),
         };
-        let new_header = format!("b/{display_path}");
-        similar::TextDiff::from_lines(self.old.as_deref().unwrap_or(""), self.new.as_str())
-            .unified_diff()
-            .context_radius(3)
-            .header(&old_header, &new_header)
-            .to_string()
+        let new_header = match self.new {
+            Some(_) => format!("b/{display_path}"),
+            None => "/dev/null".to_string(),
+        };
+        similar::TextDiff::from_lines(
+            self.old.as_deref().unwrap_or(""),
+            self.new.as_deref().unwrap_or(""),
+        )
+        .unified_diff()
+        .context_radius(3)
+        .header(&old_header, &new_header)
+        .to_string()
     }
 }
 

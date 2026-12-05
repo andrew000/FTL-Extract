@@ -70,6 +70,14 @@
   `[tool.ftl-extract.extract]` when that locale has a directory. Both are warnings by default;
   `# ftl-extract: ignore parity` and `ignore variables` opt a message out, on either side. Syntax errors in the
   reference locale, or in a checked one, are reported and stop the run instead of being compared in part.
+- `ftl rename OLD NEW` renames a message in the Python code and in every locale, references in other messages
+  included, keeping the form of each call: `i18n.get("old")`, `L("old")` or `i18n.menu.title()`. `--to FILE` moves
+  the message to another `.ftl` file and sets `_path=` on the calls; a file left with no entries is deleted.
+  Everything is checked before anything is written: it refuses a new name that is already used or defined, a call
+  it cannot rewrite, and a file that does not parse.
+  An attribute call whose new key cannot be attributes becomes `i18n.get("new")` only with
+  `--rewrite-attribute-calls` or `rewrite-attribute-calls = true` in `[tool.ftl-extract.rename]`. `--dry-run` and
+  `--diff` preview the change. Paths and scanning options come from `[tool.ftl-extract.extract]`.
 
 ### Behavior changes
 

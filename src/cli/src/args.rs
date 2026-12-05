@@ -178,6 +178,45 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false)]
         no_cache: bool,
     },
+    /// Rename a message in the Python code and in every locale
+    Rename {
+        /// The message to rename
+        #[arg()]
+        old_key: String,
+
+        /// Its new name; the same name with --to only moves it
+        #[arg()]
+        new_key: String,
+
+        /// Move the message to this .ftl file, as `_path=` writes it, e.g. `menu.ftl`
+        #[arg(long, value_name = "FILE")]
+        to: Option<String>,
+
+        /// Path to the code directory; defaults to the extract section's `code-path`
+        #[arg(long)]
+        code_path: Option<PathBuf>,
+
+        /// Path to the locales directory; defaults to the extract section's `locales-path`
+        #[arg(long)]
+        locales_path: Option<PathBuf>,
+
+        /// Rename only in this locale. Repeatable. Default: every locale directory
+        #[arg(short = 'l', long = "language", default_values_t = Vec::<String>::new())]
+        language: Vec<String>,
+
+        /// Rewrite `i18n.menu.title()` to `i18n.get("new-key")` when the new name cannot be
+        /// written as attributes
+        #[arg(long, default_value_t = false)]
+        rewrite_attribute_calls: bool,
+
+        /// Do not write any file
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Print a unified diff of every file that changes, or with --dry-run would change
+        #[arg(long, default_value_t = false)]
+        diff: bool,
+    },
     /// Show how far each locale is translated
     Stats {
         /// Path to locales directory containing locale folders (e.g. en, uk)

@@ -128,6 +128,17 @@ listed under [Severities](commands/check.md#severities).
 severity = { stale = "error", untranslated = "warn" }
 ```
 
+## `[tool.ftl-extract.rename]`
+
+[`ftl rename`](commands/rename.md) reads paths and the way code is scanned from `[tool.ftl-extract.extract]`.
+
+| Key                       | Type | Default | CLI                         |
+|---------------------------|------|---------|-----------------------------|
+| `rewrite-attribute-calls` | bool | `false` | `--rewrite-attribute-calls` |
+
+With `rewrite-attribute-calls`, a call such as `i18n.menu.title()` becomes `i18n.get("new-key")` when the new key
+cannot be written as attributes.
+
 ## Full example
 
 ```toml title="pyproject.toml"
@@ -152,4 +163,7 @@ languages = ["uk"]
 suggest-from = ["en"]
 severity = { stale = "error" }
 report-path = "reports/ftl-check"
+
+[tool.ftl-extract.rename]
+rewrite-attribute-calls = true
 ```

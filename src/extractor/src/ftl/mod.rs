@@ -7,4 +7,5 @@ mod ftl_importer;
 mod ftl_path;
 pub mod matcher;
 mod process;
+pub mod rename;
 pub mod utils;

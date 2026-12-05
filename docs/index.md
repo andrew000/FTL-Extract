@@ -25,6 +25,10 @@ dependencies at runtime and handles tens of thousands of keys in well under a se
 :   Shows how far each locale is translated, as a table or JSON, and can fail CI below a percent. See
     [ftl stats](commands/stats.md).
 
+`ftl rename`
+:   Renames a message in the Python code and in every locale at once, and can move it to another `.ftl` file. See
+    [ftl rename](commands/rename.md).
+
 ## Installation
 
 === "uv"

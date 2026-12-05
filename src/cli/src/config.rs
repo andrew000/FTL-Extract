@@ -24,6 +24,7 @@ pub struct FtlExtractConfig {
     pub extract: Option<ExtractPyprojectConfig>,
     pub stub: Option<StubPyprojectConfig>,
     pub check: Option<CheckPyprojectConfig>,
+    pub rename: Option<RenamePyprojectConfig>,
     /// Keys `ftl` does not know, kept to warn about them.
     #[serde(flatten)]
     pub unknown: BTreeMap<String, toml::Value>,
@@ -42,6 +43,10 @@ impl FtlExtractConfig {
             ),
             ("stub", self.stub.as_ref().map(|section| &section.unknown)),
             ("check", self.check.as_ref().map(|section| &section.unknown)),
+            (
+                "rename",
+                self.rename.as_ref().map(|section| &section.unknown),
+            ),
         ];
         let mut keys = self
             .unknown
@@ -116,6 +121,14 @@ pub struct CheckPyprojectConfig {
     pub unknown: BTreeMap<String, toml::Value>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RenamePyprojectConfig {
+    pub rewrite_attribute_calls: Option<bool>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
+}
+
 pub fn load_pyproject_config(path: Option<PathBuf>) -> Result<Option<LoadedProjectConfig>> {
     let Some(path) = path.or_else(find_pyproject) else {
         return Ok(None);
@@ -163,6 +176,7 @@ pub enum ConfigSampleCommand {
     Extract,
     Stub,
     Check,
+    Rename,
 }
 
 pub fn render_config_sample(command: Option<ConfigSampleCommand>) -> &'static str {
@@ -170,12 +184,13 @@ pub fn render_config_sample(command: Option<ConfigSampleCommand>) -> &'static st
         Some(ConfigSampleCommand::Extract) => EXTRACT_SAMPLE,
         Some(ConfigSampleCommand::Stub) => STUB_SAMPLE,
         Some(ConfigSampleCommand::Check) => CHECK_SAMPLE,
+        Some(ConfigSampleCommand::Rename) => RENAME_SAMPLE,
         None => FULL_SAMPLE.as_str(),
     }
 }
 
 static FULL_SAMPLE: LazyLock<String> =
-    LazyLock::new(|| [EXTRACT_SAMPLE, STUB_SAMPLE, CHECK_SAMPLE].join("\n"));
+    LazyLock::new(|| [EXTRACT_SAMPLE, STUB_SAMPLE, CHECK_SAMPLE, RENAME_SAMPLE].join("\n"));
 
 const EXTRACT_SAMPLE: &str = r#"[tool.ftl-extract.extract]
 code-path = "app/bot"
@@ -228,6 +243,12 @@ report-format = "json"
 # checks = ["stale"]        # Requires code-path.
 # checks = ["kwargs"]       # Requires code-path.
 # checks = ["syntax", "references", "missing", "kwargs"]
+"#;
+
+const RENAME_SAMPLE: &str = r#"[tool.ftl-extract.rename]
+# `ftl rename` reads paths and names from the extract section. With this on, a call such as
+# `i18n.menu.title()` becomes `i18n.get("new-key")` when the new name cannot be attributes.
+rewrite-attribute-calls = false
 "#;
 
 fn find_pyproject() -> Option<PathBuf> {
@@ -328,6 +349,7 @@ report-format = "json"
         assert!(sample.contains("[tool.ftl-extract.extract]"));
         assert!(sample.contains("[tool.ftl-extract.stub]"));
         assert!(sample.contains("[tool.ftl-extract.check]"));
+        assert!(sample.contains("[tool.ftl-extract.rename]"));
     }
 
     #[test]
@@ -349,5 +371,10 @@ report-format = "json"
         assert!(!sample.contains("[tool.ftl-extract.extract]"));
         assert!(!sample.contains("[tool.ftl-extract.stub]"));
         assert!(sample.contains("[tool.ftl-extract.check]"));
+
+        let sample = render_config_sample(Some(ConfigSampleCommand::Rename));
+
+        assert!(!sample.contains("[tool.ftl-extract.check]"));
+        assert!(sample.contains("[tool.ftl-extract.rename]"));
     }
 }

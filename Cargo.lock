@@ -508,6 +508,7 @@ dependencies = [
  "rayon",
  "ruff_python_ast",
  "ruff_python_parser",
+ "ruff_text_size",
  "similar",
  "smallvec 2.0.0-rc.1",
  "tempfile",

@@ -3,10 +3,10 @@
 ## `ftl config sample`
 
 ```
-ftl config sample [--command <extract|stub|check>]
+ftl config sample [--command <extract|stub|check|rename>]
 ```
 
-Prints a ready-to-edit `pyproject.toml` configuration. Without `--command`, all three tables are printed:
+Prints a ready-to-edit `pyproject.toml` configuration. Without `--command`, every table is printed:
 
 ```shell
 ftl config sample >> pyproject.toml

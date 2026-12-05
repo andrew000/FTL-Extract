@@ -7,7 +7,7 @@
 - `ftl extract --cache` is gone: the cache is always on. The flag now fails with clap's `unexpected argument`
   error. `--no-cache`, `--cache-path` and `--clear-cache` stay.
 - The `cache` key under `[tool.ftl-extract.extract]` is gone. `ftl extract --no-cache` is the only way to turn the
-  cache off; `ftl check` always uses it. A leftover `cache = false` is ignored like any other unknown key, so the
+  cache off; `ftl check` always uses it. A leftover `cache = false` is ignored with an unknown-key warning, so the
   cache is used and `.ftl-extract-cache/` appears next to `pyproject.toml`. `cache-path` and `clear-cache` stay.
 - The legacy ignore marker spellings are gone: `# ftl-extract: ignore-untranslated` and a comment line that is just
   `ignore` no longer opt a message out of `ftl check --check untranslated`, so such messages are reported as
@@ -16,10 +16,14 @@
   or `kwargs`.
 - The `comment-junks` key under `[tool.ftl-extract.extract]` is no longer read, as announced in `0.12.1`. It had no
   effect since then; the `comment-junks has no effect and will be removed in 0.13` warning is gone with it, and a
-  leftover key is ignored like any other unknown key.
+  leftover key gets the unknown-key warning.
+- `ftl extract --append-ignore-attributes` is now `--ignore-attributes-append`, like `--i18n-keys-append`,
+  `--exclude-dirs-append` and the `ignore-attributes-append` key. The short form `-I` stays.
 
 ### Added
 
+- `ftl` warns about every key under `[tool.ftl-extract]` it does not know, such as a typo or a key a release
+  removed: `Unknown key `tool.ftl-extract.extract.cache` in pyproject.toml is ignored`.
 - `ftl check --output-format github` prints every problem as a GitHub Actions annotation, so it shows up on its line
   in the pull request. `json` prints the JSON report instead. `output-format` in `[tool.ftl-extract.check]` sets it.
 - `ftl extract --diff` prints a unified diff of every `.ftl` file that changes, or with `--dry-run` would change, to
@@ -30,7 +34,8 @@
   `--check variables` compares the variables of each message with it. Neither needs the code. The reference locale
   is `--reference-locale`, `reference-locale` in `[tool.ftl-extract.check]`, or the first of `languages` in
   `[tool.ftl-extract.extract]` when that locale has a directory. Both are warnings by default;
-  `# ftl-extract: ignore parity` and `ignore variables` opt a message out.
+  `# ftl-extract: ignore parity` and `ignore variables` opt a message out, on either side. Syntax errors in the
+  reference locale, or in a checked one, are reported and stop the run instead of being compared in part.
 
 ### Behavior changes
 

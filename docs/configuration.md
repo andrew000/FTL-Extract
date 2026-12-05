@@ -14,6 +14,13 @@ Every option can be given on the command line or stored in `pyproject.toml`, one
 2. Otherwise the value from `pyproject.toml` is used.
 3. Otherwise the built-in default applies.
 
+A key under `[tool.ftl-extract]` that `ftl` does not know, such as a typo or a key a release removed, is ignored
+with a warning:
+
+```
+[WARN  cli] Unknown key `tool.ftl-extract.extract.cache` in pyproject.toml is ignored
+```
+
 List options are replaced, not merged: `-k L` on the command line replaces the whole `i18n-keys` list from
 `pyproject.toml`. Use the `*-append` options to add to the default list instead.
 
@@ -47,7 +54,7 @@ ftl config sample --command check
 | `exclude-dirs`             | list of globs   | see below              | `-e`, `--exclude-dirs`           |
 | `exclude-dirs-append`      | list of globs   | `[]`                   | `-E`, `--exclude-dirs-append`    |
 | `ignore-attributes`        | list of strings | see below              | `-i`, `--ignore-attributes`      |
-| `ignore-attributes-append` | list of strings | `[]`                   | `-I`, `--append-ignore-attributes` |
+| `ignore-attributes-append` | list of strings | `[]`                   | `-I`, `--ignore-attributes-append` |
 | `ignore-kwargs`            | list of strings | `[]`                   | `--ignore-kwargs`                |
 | `default-ftl-file`         | path            | `"_default.ftl"`       | `--default-ftl-file`             |
 | `comment-keys-mode`        | `"comment"`, `"warn"` | `"comment"`      | `--comment-keys-mode`            |

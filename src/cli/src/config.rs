@@ -24,6 +24,41 @@ pub struct FtlExtractConfig {
     pub extract: Option<ExtractPyprojectConfig>,
     pub stub: Option<StubPyprojectConfig>,
     pub check: Option<CheckPyprojectConfig>,
+    /// Keys `ftl` does not know, kept to warn about them.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
+}
+
+impl FtlExtractConfig {
+    /// Every key under `[tool.ftl-extract]` that `ftl` does not know, as a dotted path
+    /// (`tool.ftl-extract.extract.cache`), sorted. Such keys are ignored, so a typo or a key a
+    /// release removed would otherwise go unnoticed.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let prefix = "tool.ftl-extract";
+        let sections = [
+            (
+                "extract",
+                self.extract.as_ref().map(|section| &section.unknown),
+            ),
+            ("stub", self.stub.as_ref().map(|section| &section.unknown)),
+            ("check", self.check.as_ref().map(|section| &section.unknown)),
+        ];
+        let mut keys = self
+            .unknown
+            .keys()
+            .map(|key| format!("{prefix}.{key}"))
+            .collect::<Vec<_>>();
+        for (name, unknown) in sections {
+            keys.extend(
+                unknown
+                    .into_iter()
+                    .flat_map(BTreeMap::keys)
+                    .map(|key| format!("{prefix}.{name}.{key}")),
+            );
+        }
+        keys.sort();
+        keys
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -48,6 +83,8 @@ pub struct ExtractPyprojectConfig {
     pub clear_cache: Option<bool>,
     pub allow_parse_errors: Option<bool>,
     pub leak_memory: Option<bool>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -56,6 +93,8 @@ pub struct StubPyprojectConfig {
     pub locales_path: Option<PathBuf>,
     pub stub_path: Option<PathBuf>,
     pub export_tree: Option<bool>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -73,6 +112,8 @@ pub struct CheckPyprojectConfig {
     pub output_format: Option<String>,
     pub report_path: Option<PathBuf>,
     pub report_format: Option<String>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 pub fn load_pyproject_config(path: Option<PathBuf>) -> Result<Option<LoadedProjectConfig>> {

@@ -374,3 +374,75 @@ fn extract_diff_prints_a_unified_diff_to_stdout() {
     assert_exit(&output, 0, "FTL files changed: 0");
     assert_eq!(stdout(&output), "");
 }
+
+#[test]
+fn reference_locale_with_a_syntax_error_stops_parity() {
+    let temp = TempDir::new().unwrap();
+    write(&temp.path().join("locales/en/_default.ftl"), "hello = \n");
+    write(
+        &temp.path().join("locales/uk/_default.ftl"),
+        "hello = Привіт\n",
+    );
+
+    // `en` is not checked, so `syntax` does not see it; `parity` reports its error instead of
+    // comparing with half of the file.
+    let output = ftl(temp.path())
+        .args([
+            "check",
+            "locales",
+            "-l",
+            "uk",
+            "--check",
+            "syntax",
+            "--check",
+            "parity",
+            "--reference-locale",
+            "en",
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout.contains("error[syntax]"), "{stdout}");
+    assert!(stdout.contains("Locale: en"), "{stdout}");
+    assert!(!stdout.contains("[parity]"), "{stdout}");
+}
+
+#[test]
+fn unknown_pyproject_keys_are_reported() {
+    let output = run_with_config(
+        "[tool.ftl-extract]\nextrac = {}\n\
+         [tool.ftl-extract.extract]\ncode-path = \"code\"\nlocales-path = \"locales\"\n\
+         cache = false\n\
+         [tool.ftl-extract.check]\nlocales-path = \"locales\"\nseverity = { stale = \"error\" }\n",
+        &["extract"],
+    );
+
+    assert_exit(
+        &output,
+        0,
+        "Unknown key `tool.ftl-extract.extract.cache` in pyproject.toml is ignored",
+    );
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("Unknown key `tool.ftl-extract.extrac` in pyproject.toml is ignored"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("Unknown key").count(), 2, "{stderr}");
+}
+
+#[test]
+fn extract_takes_ignore_attributes_append() {
+    let config = "[tool.ftl-extract.extract]\ncode-path = \"code\"\nlocales-path = \"locales\"\n";
+
+    let output = run_with_config(config, &["extract", "--ignore-attributes-append", "x"]);
+    assert_exit(&output, 0, "Done in");
+
+    let output = run_with_config(config, &["extract", "--append-ignore-attributes", "x"]);
+    assert_exit(
+        &output,
+        2,
+        "unexpected argument '--append-ignore-attributes'",
+    );
+}

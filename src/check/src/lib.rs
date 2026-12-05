@@ -7,8 +7,9 @@ pub use checks::{
     check_duplicates_with_cache, check_kwargs, check_kwargs_with_cache, check_missing,
     check_missing_with_cache, check_parity_with_cache, check_references,
     check_references_with_cache, check_stale, check_stale_with_cache, check_syntax,
-    check_syntax_with_cache, check_untranslated, check_untranslated_with_cache,
-    check_variables_with_cache, code_extraction_errors, extract_check_code, validate_check_locales,
+    check_syntax_of_locales_with_cache, check_syntax_with_cache, check_untranslated,
+    check_untranslated_with_cache, check_variables_with_cache, code_extraction_errors,
+    extract_check_code, validate_check_locales,
 };
 pub use parser::CheckLocaleCache;
 pub use render::{

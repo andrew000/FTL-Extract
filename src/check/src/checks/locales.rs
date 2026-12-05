@@ -146,7 +146,8 @@ pub fn check_parity_with_cache(cache: &CheckLocaleCache, reference: &str) -> Che
 /// Messages whose variables differ from the same message, in the same file, of the reference
 /// locale. Variables reached through `{ message }` and `{ -term }` references and those of
 /// the message's attributes count, so a translation may move a variable into a referenced
-/// term. Messages that only one of the two has are left to `parity`.
+/// term. Messages that only one of the two has are left to `parity`. An `ignore variables`
+/// marker on the message in either locale skips it.
 pub fn check_variables_with_cache(cache: &CheckLocaleCache, reference: &str) -> CheckResult {
     let options = VariableOptions {
         include_own_attributes: true,
@@ -175,9 +176,12 @@ pub fn check_variables_with_cache(cache: &CheckLocaleCache, reference: &str) -> 
                 else {
                     continue;
                 };
-                if IgnoreMarker::parse(message.comment.as_ref())
-                    .is_some_and(|marker| marker.ignores("variables"))
-                {
+                // A marker on either side opts the message out, so one on the reference covers
+                // every translation of it.
+                if [message, *reference_message].into_iter().any(|message| {
+                    IgnoreMarker::parse(message.comment.as_ref())
+                        .is_some_and(|marker| marker.ignores("variables"))
+                }) {
                     continue;
                 }
 
@@ -481,6 +485,8 @@ mod tests {
                  attr = Text\n    .title = { $who }\n\
                  same = { $a } { $b }\n\
                  ignored = { $z }\n\
+                 # ftl-extract: ignore variables\n\
+                 ignored-in-reference = { $p }\n\
                  only-en = { $x }\n",
             ),
             (
@@ -493,7 +499,8 @@ mod tests {
                  attr = Текст\n    .title = { $who }\n\
                  same = { $b } { $a }\n\
                  # ftl-extract: ignore variables\n\
-                 ignored = { $y }\n",
+                 ignored = { $y }\n\
+                 ignored-in-reference = { $q }\n",
             ),
         ]);
 

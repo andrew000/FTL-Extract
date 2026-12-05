@@ -232,14 +232,14 @@ mod tests {
     }
 
     #[test]
-    fn test_ignore_untranslated_marker_skips_placeholder() -> Result<()> {
+    fn test_removed_marker_spellings_do_not_skip_placeholder() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let locales = temp_dir.path().join("locales");
         fs::create_dir_all(locales.join("en"))?;
 
         fs::write(
             locales.join("en").join("_default.ftl"),
-            "# ftl-extract: ignore-untranslated\nbalance = balance\nnormal = normal\n",
+            "# ftl-extract: ignore-untranslated\nbalance = balance\n# ignore\nbrand = brand\n",
         )?;
 
         let result = check_untranslated(CheckUntranslatedConfig {
@@ -248,8 +248,9 @@ mod tests {
             suggest_from: vec![],
         })?;
 
-        assert_eq!(result.untranslated.len(), 1);
-        assert_eq!(result.untranslated[0].key, "normal");
+        let mut keys: Vec<_> = result.untranslated.iter().map(|item| &item.key).collect();
+        keys.sort();
+        assert_eq!(keys, ["balance", "brand"]);
         Ok(())
     }
 

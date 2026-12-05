@@ -69,5 +69,5 @@ A call with `**kwargs` needs no marker; see [Variables and kwargs](kwargs.md#cal
 - A message kept by a marker is checked like a used one, so a reference to a message or term that does not exist
   still aborts `ftl extract`.
 - Run `ftl extract --verbose` to list kept keys: `key "status-ok" is kept: marker ignores stale`.
-- The older spelling `# ftl-extract: ignore-untranslated`, and a bare `# ignore` line, still work as aliases of
-  `# ftl-extract: ignore untranslated`.
+- The old spellings `# ftl-extract: ignore-untranslated` and a bare `# ignore` line are no longer markers, so
+  `ftl check` reports such messages as untranslated. Write `# ftl-extract: ignore untranslated` instead.

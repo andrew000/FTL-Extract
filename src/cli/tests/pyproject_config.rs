@@ -169,14 +169,24 @@ fn extract_cache_can_be_turned_off() {
     assert_success(&output);
     assert!(!cached);
 
-    let (output, cached) = extract_cache_run("cache = false", &["--cache"]);
+    // `--clear-cache` needs the cache, so it turns `cache = false` back on for the run.
+    let (output, cached) = extract_cache_run("cache = false", &["--clear-cache"]);
     assert_success(&output);
     assert!(cached);
 }
 
 #[test]
+fn extract_rejects_the_removed_cache_flag() {
+    let (output, cached) = extract_cache_run("", &["--cache"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unexpected argument '--cache'"), "{stderr}");
+    assert!(!cached);
+}
+
+#[test]
 fn extract_no_cache_conflicts_with_cache_flags() {
-    for flag in ["--cache", "--clear-cache"] {
+    for flag in ["--clear-cache", "--cache-path=cache"] {
         let (output, cached) = extract_cache_run("", &["--no-cache", flag]);
         assert_eq!(output.status.code(), Some(2), "{flag}");
         assert!(!cached);

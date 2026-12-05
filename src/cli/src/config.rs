@@ -148,7 +148,8 @@ exclude-dirs-append = ["./tests/*"]
 ignore-kwargs = ["when"]
 comment-keys-mode = "comment"
 line-endings = "lf"
-cache = true
+# The extraction cache is on by default; turn it off with:
+# cache = false
 # Skip freeing parsed entries before exit: faster on large projects.
 leak-memory = false
 "#;

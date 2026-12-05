@@ -265,14 +265,25 @@ pub(super) fn save_cache(path: &Path, cache: &CacheFile) {
     }
 }
 
-fn cached_key_to_fluent_key(cached: CachedFluentKey) -> FluentKey {
+/// The `Arc` of `path` among those already made for a file, or a new one: the keys of a file
+/// share a handful of paths, so each is allocated once, as a fresh parse does.
+fn shared_path(paths: &mut Vec<Arc<PathBuf>>, path: &Path) -> Arc<PathBuf> {
+    if let Some(shared) = paths.iter().find(|shared| shared.as_path() == path) {
+        return shared.clone();
+    }
+    let shared = Arc::new(path.to_path_buf());
+    paths.push(shared.clone());
+    shared
+}
+
+fn cached_key_to_fluent_key(cached: &CachedFluentKey, paths: &mut Vec<Arc<PathBuf>>) -> FluentKey {
     // `code_message` sorts the kwargs, so an entry cached in call order by an older build
     // yields the same message as a fresh parse.
     let mut fluent_key = FluentKey::new(
-        Arc::new(cached.code_path),
+        shared_path(paths, &cached.code_path),
         cached.key.clone(),
-        FluentEntry::Message(code_message(cached.key, cached.kwargs)),
-        Arc::new(cached.ftl_path),
+        FluentEntry::Message(code_message(cached.key.clone(), cached.kwargs.clone())),
+        shared_path(paths, &cached.ftl_path),
         None,
     );
 
@@ -318,13 +329,13 @@ fn fluent_key_to_cached_key(fluent_key: FluentKey) -> CachedFluentKey {
 }
 
 pub(super) fn cached_file_to_keys(cached: &CachedPyFile) -> FastHashMap<String, FluentKey> {
-    cached
-        .keys
-        .iter()
-        .cloned()
-        .map(cached_key_to_fluent_key)
-        .map(|key| (key.key.clone(), key))
-        .collect()
+    let mut paths = Vec::new();
+    let mut keys = FastHashMap::with_capacity_and_hasher(cached.keys.len(), Default::default());
+    for cached_key in &cached.keys {
+        let key = cached_key_to_fluent_key(cached_key, &mut paths);
+        keys.insert(key.key.clone(), key);
+    }
+    keys
 }
 
 pub(super) fn keys_to_cached_file(
@@ -547,7 +558,7 @@ mod tests {
             kwargs_unknown_column: None,
         };
 
-        let loaded = cached_key_to_fluent_key(cached);
+        let loaded = cached_key_to_fluent_key(&cached, &mut Vec::new());
 
         assert_eq!(kwargs_from_key(&loaded), vec!["a", "b"]);
         assert_eq!(

@@ -18,14 +18,14 @@ use crate::ftl::process::serializer::generate_ftl;
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
 use common::write_atomically;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use rayon::prelude::{
     IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
 };
 use smallvec::SmallVec;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct ExtractConfig {
@@ -60,43 +60,43 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
         statistics.init_lang(lang);
     }
 
-    // Loaded once and only read while the code and the locales are scanned; the updates of
-    // both are applied afterwards and the file is written at most once.
-    let mut cache = config.cache.then(|| {
-        open_extraction_cache(
-            &config.i18n_keys,
-            &config.i18n_keys_prefix,
-            &config.exclude_dirs,
-            &config.ignore_attributes,
-            &config.ignore_kwargs,
-            &config.default_ftl_file,
-            config.cache_path.as_deref(),
-            config.clear_cache,
-        )
-    });
-    let cache_file = cache.as_ref().map(|(_, cache)| cache);
+    // The cache is loaded once and only read while the code and the locales are scanned; the
+    // updates of both are applied afterwards and the file is written at most once. It loads
+    // while both directory trees are listed, which needs no cache: each scan waits for it only
+    // once its files are listed.
+    let cache_slot: OnceLock<Option<(PathBuf, CacheFile)>> = OnceLock::new();
+    let cache_file = || cache_slot.wait().as_ref().map(|(_, cache)| cache);
 
     // The Python sources and the `.ftl` files are independent and both only read, so they are
     // scanned at the same time. Errors keep their order: a problem in the Python sources is
     // reported before one in the `.ftl` files, as if the import had not run.
     let start = std::time::Instant::now();
-    let (extraction, imports) = rayon::join(
+    let ((), (extraction, imports)) = rayon::join(
+        // Runs on this thread first, so the slot is filled even if no other thread is free.
         || {
-            let extraction = extract_fluent_keys_with_cache(
-                &config.code_path,
-                &config.i18n_keys,
-                &config.i18n_keys_prefix,
-                &config.exclude_dirs,
-                &config.ignore_attributes,
-                &config.ignore_kwargs,
-                &config.default_ftl_file,
-                cache_file,
-            );
-            info!(target: "extractor::ftl", "FTL Extraction completed in {:.3?}s.", start.elapsed().as_secs_f64());
-            extraction
+            let _ = cache_slot.set(load_extraction_cache(&config));
         },
-        || import_languages(&config, cache_file),
+        || {
+            rayon::join(
+                || {
+                    let extraction = extract_fluent_keys_with_cache(
+                        &config.code_path,
+                        &config.i18n_keys,
+                        &config.i18n_keys_prefix,
+                        &config.exclude_dirs,
+                        &config.ignore_attributes,
+                        &config.ignore_kwargs,
+                        &config.default_ftl_file,
+                        &cache_file,
+                    );
+                    info!(target: "extractor::ftl", "FTL Extraction completed in {:.3?}s.", start.elapsed().as_secs_f64());
+                    extraction
+                },
+                || import_languages(&config, &cache_file),
+            )
+        },
     );
+    let mut cache = cache_slot.into_inner().flatten();
     let (extraction, code_cache_updates) = extraction?;
 
     // The Python files are cached even when the run stops below, so the next run does not
@@ -412,9 +412,9 @@ struct LanguageImport {
 /// Lists the `.ftl` files of every language and imports them, except for a locale whose files
 /// are exactly those of its cache record: whether it can be skipped depends on the code, which
 /// is scanned meanwhile, so it is imported later if it cannot.
-fn import_languages(
+fn import_languages<'c>(
     config: &ExtractConfig,
-    cache: Option<&CacheFile>,
+    cache: &(dyn Fn() -> Option<&'c CacheFile> + Sync),
 ) -> Result<Vec<LanguageImport>> {
     config
         .languages
@@ -423,6 +423,7 @@ fn import_languages(
             let mut statistics = ExtractionStatistics::new();
             statistics.init_lang(lang);
             let (locale_dir, entries) = locale_ftl_files(&config.locales_path, lang)?;
+            let cache = cache();
             let file_states = cache.map(|_| ftl_file_states(&locale_dir, &entries));
             let paths: Vec<PathBuf> = entries.into_iter().map(|(path, _)| path).collect();
             let recorded = cache.zip(file_states.as_ref()).and_then(|(cache, files)| {
@@ -453,6 +454,30 @@ fn import_languages(
             })
         })
         .collect()
+}
+
+/// The cache of `config`, when it is on. A panic while loading it, which would leave both
+/// scans waiting for it forever, runs without the cache instead.
+fn load_extraction_cache(config: &ExtractConfig) -> Option<(PathBuf, CacheFile)> {
+    if !config.cache {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        open_extraction_cache(
+            &config.i18n_keys,
+            &config.i18n_keys_prefix,
+            &config.exclude_dirs,
+            &config.ignore_attributes,
+            &config.ignore_kwargs,
+            &config.default_ftl_file,
+            config.cache_path.as_deref(),
+            config.clear_cache,
+        )
+    }))
+    .inspect_err(
+        |_| error!(target: "extractor::ftl", "Loading the cache failed; running without it."),
+    )
+    .ok()
 }
 
 /// Stops the run when a locale defines a name more than once, so that no locale is written

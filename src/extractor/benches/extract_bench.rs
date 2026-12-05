@@ -132,6 +132,56 @@ fn bench_sparse_project_420files_5langs(c: &mut Criterion) {
     });
 }
 
+/// `project_100files_5langs` with `--cache`, after a run that found nothing to do: the Python
+/// files and every locale are skipped.
+fn bench_project_100files_5langs_cached(c: &mut Criterion) {
+    bench_extract_cached(c, "project_100files_5langs_cached", false);
+}
+
+/// As above, but the code asks for one key the locales do not have yet, so every locale is
+/// read and processed again (the Python files stay cached).
+fn bench_project_100files_5langs_cached_new_key(c: &mut Criterion) {
+    bench_extract_cached(c, "project_100files_5langs_cached_new_key", true);
+}
+
+fn bench_extract_cached(c: &mut Criterion, name: &str, new_key: bool) {
+    let tmp = TempDir::new().unwrap();
+    setup_project_fixtures(tmp.path(), 100, 20, LANGS_5);
+    let mut config = make_config(
+        tmp.path().join("code"),
+        tmp.path().join("locales"),
+        LANGS_5,
+        &["self", "cls"],
+    );
+    config.cache = true;
+    config.cache_path = Some(tmp.path().join("cache"));
+    // The first run writes the fixtures in canonical form, the second records the locales.
+    extract(ExtractConfig {
+        dry_run: false,
+        ..config.clone()
+    })
+    .unwrap();
+    let stats = extract(config.clone()).unwrap();
+    assert!(
+        stats.ftl_keys_added.values().all(|&n| n == 0) && stats.ftl_files_changed.is_empty(),
+        "{name}: fixtures out of sync with code: {stats:?}"
+    );
+    if new_key {
+        std::fs::write(
+            tmp.path().join("code").join("zz_new.py"),
+            "i18n.get(\"brand-new-key\")\n",
+        )
+        .unwrap();
+        let stats = extract(config.clone()).unwrap();
+        assert!(
+            stats.ftl_keys_added.values().all(|&n| n == 1),
+            "{name}: {stats:?}"
+        );
+    }
+
+    c.bench_function(name, |b| b.iter(|| extract(config.clone()).unwrap()));
+}
+
 criterion_group!(
     benches,
     bench_500keys_1lang,
@@ -140,5 +190,7 @@ criterion_group!(
     bench_2000keys_10langs,
     bench_project_100files_5langs,
     bench_sparse_project_420files_5langs,
+    bench_project_100files_5langs_cached,
+    bench_project_100files_5langs_cached_new_key,
 );
 criterion_main!(benches);

@@ -110,6 +110,11 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
     stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` under the current directory, so run `ftl` from the
     same directory to reuse it. Files that fail to parse are never cached.
 
+    A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes
+    and modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode`
+    and `line-endings`) changed since. A locale that a run changed, or would change in a dry run, is read again on
+    the next run.
+
 `--cache-path <PATH>`
 :   A directory or file for the cache. Enables the cache. In `pyproject.toml` a relative path is resolved from the
     file's directory, which keeps the cache in one place wherever `ftl` runs.

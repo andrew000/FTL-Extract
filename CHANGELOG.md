@@ -5,8 +5,8 @@
 ### Performance
 
 `ftl extract` is faster again, most of all on projects where few modules call i18n. A project with 20 modules that
-call i18n and 400 that do not goes from 21 to 10 ms; a single file with 500 keys goes from 1.2 to 0.7 ms; 2000 keys
-in 10 locales go from 9.7 to 7.9 ms. Where the time went:
+call i18n and 400 that do not goes from 21 to 9 ms; a single file with 500 keys goes from 1.2 to 0.7 ms; 2000 keys
+in 10 locales go from 9.7 to 7.4 ms. Where the time went:
 
 - A Python file is parsed only when one of `i18n-keys` appears in it as a whole word. The check used to look for the
   key anywhere, so the default key `L` sent nearly every file (`List`, `Literal`, `LOG`) to the parser. Prefixes are
@@ -22,6 +22,14 @@ in 10 locales go from 9.7 to 7.9 ms. Where the time went:
 - Each locale is compared with the code in one pass: a key found in code is looked up once instead of several times,
   and the keys to comment out are moved out of the stored entries instead of being copied.
 - Generated `.ftl` text that already has the configured line endings is no longer copied twice to normalize them.
+- The `.ftl` files of a locale are listed with the standard library instead of the `ignore` crate's walker, which
+  opened `.ignore` and `.gitignore` in every directory. The rules are unchanged. `ftl check` and `ftl stub` list
+  `.ftl` files the same way.
+- With `--cache`, a locale is not read at all when the last run left it unchanged and neither its `.ftl` files nor
+  the keys found in code changed since. A project with 100 modules and 2000 keys in 5 locales goes from 7.9 to
+  2.6 ms with `--cache` when nothing changed; a run whose code asks for a new key takes as long as before. A locale
+  is skipped from the run after one that found nothing to do in it.
+  The cache schema is now `v5`, so the first run after the upgrade starts from an empty cache.
 
 ### Internal
 

@@ -1,7 +1,7 @@
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap};
 use anyhow::{Context, Result, bail};
-use common::{FtlWalk, ftl_files, line_column};
+use common::{FtlWalk, ftl_file_entries, ftl_files, line_column};
 use fluent_syntax::ast::Entry;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -233,13 +233,33 @@ pub(crate) fn import_ftl_from_dir(
 ) -> Result<(ImportResult, Originals, Vec<DuplicateKey>)> {
     let locale_dir = path.join(locale);
     let paths = ftl_files(&locale_dir, FtlWalk::Filtered)?;
+    import_ftl_paths(&locale_dir, locale, &paths, statistics)
+}
 
+/// The `.ftl` files `import_ftl_from_dir` reads for `locale`, sorted by path, with their
+/// metadata.
+pub(crate) fn locale_ftl_files(
+    path: &Path,
+    locale: &str,
+) -> Result<(PathBuf, Vec<(PathBuf, std::fs::Metadata)>)> {
+    let locale_dir = path.join(locale);
+    let entries = ftl_file_entries(&locale_dir, FtlWalk::Filtered)?;
+    Ok((locale_dir, entries))
+}
+
+/// [`import_ftl_from_dir`] for files already listed with [`locale_ftl_files`].
+pub(crate) fn import_ftl_paths(
+    locale_dir: &Path,
+    locale: &String,
+    paths: &[PathBuf],
+    statistics: &mut ExtractionStatistics,
+) -> Result<(ImportResult, Originals, Vec<DuplicateKey>)> {
     let files_count = paths.len();
     *statistics.ftl_files_count.get_mut(locale).unwrap() += files_count;
 
     let imports = paths
         .par_iter()
-        .map(|file_path| import_from_ftl(file_path, &locale_dir))
+        .map(|file_path| import_from_ftl(file_path, locale_dir))
         .collect::<Result<Vec<_>>>()?;
     let mut originals = Originals::with_capacity_and_hasher(imports.len(), Default::default());
     let imports = imports
@@ -251,7 +271,7 @@ pub(crate) fn import_ftl_from_dir(
         .collect();
     let (stored_keys, stored_terms, stored_misc, duplicates) = merge_all_imports(imports);
 
-    let duplicates = duplicate_keys(&locale_dir, locale, duplicates);
+    let duplicates = duplicate_keys(locale_dir, locale, duplicates);
     Ok((
         (stored_keys, stored_terms, stored_misc),
         originals,

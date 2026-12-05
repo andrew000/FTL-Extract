@@ -448,24 +448,99 @@ pub(crate) fn extract_fluent_keys(
     cache_path: Option<&Path>,
     clear_cache: bool,
 ) -> Result<CodeExtraction> {
-    let exclude_matcher = build_exclude_matcher(path, exclude_dirs)?;
-    let py_files = find_py_files(path, &exclude_matcher);
-    let py_files_with_keys = AtomicUsize::new(0);
-    let options = cache_options(
+    let mut cache = use_cache.then(|| {
+        open_extraction_cache(
+            &i18n_keys,
+            &i18n_keys_prefix,
+            exclude_dirs,
+            &ignore_attributes,
+            &ignore_kwargs,
+            default_ftl_file,
+            cache_path,
+            clear_cache,
+        )
+    });
+    let (extraction, cache_updates) = extract_fluent_keys_with_cache(
+        path,
         &i18n_keys,
         &i18n_keys_prefix,
+        exclude_dirs,
         &ignore_attributes,
         &ignore_kwargs,
+        default_ftl_file,
+        cache.as_ref().map(|(_, cache)| cache),
+    )?;
+    if let Some((cache_file_path, cache)) = &mut cache
+        && apply_cache_updates(cache, cache_updates)
+    {
+        save_cache(cache_file_path, cache);
+    }
+    Ok(extraction)
+}
+
+/// Loads the extraction cache for these settings, or starts an empty one; returns it with the
+/// path it is saved to.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_extraction_cache(
+    i18n_keys: &FastHashSet<String>,
+    i18n_keys_prefix: &FastHashSet<String>,
+    exclude_dirs: &FastHashSet<String>,
+    ignore_attributes: &FastHashSet<String>,
+    ignore_kwargs: &FastHashSet<String>,
+    default_ftl_file: &Path,
+    cache_path: Option<&Path>,
+    clear_cache: bool,
+) -> (PathBuf, CacheFile) {
+    let options = cache_options(
+        i18n_keys,
+        i18n_keys_prefix,
+        ignore_attributes,
+        ignore_kwargs,
         exclude_dirs,
         default_ftl_file,
     );
     let cache_file_path = cache_file_path(cache_path);
-    let cache = use_cache.then(|| load_cache(&cache_file_path, &options, clear_cache));
+    let cache = load_cache(&cache_file_path, &options, clear_cache);
+    (cache_file_path, cache)
+}
+
+/// Applies the per-file updates of a scan; returns whether the cache changed.
+pub(super) fn apply_cache_updates(cache: &mut CacheFile, updates: Vec<CacheUpdate>) -> bool {
+    let changed = !updates.is_empty();
+    for update in updates {
+        match update {
+            CacheUpdate::Upsert(path, cached_file) => {
+                cache.files.insert(path, cached_file);
+            }
+            CacheUpdate::Remove(path) => {
+                cache.files.remove(&path);
+            }
+        }
+    }
+    changed
+}
+
+/// Scans the code tree with an already loaded cache, which is only read: the updates for it
+/// are returned, so the caller decides when the cache is written.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_fluent_keys_with_cache(
+    path: &Path,
+    i18n_keys: &FastHashSet<String>,
+    i18n_keys_prefix: &FastHashSet<String>,
+    exclude_dirs: &FastHashSet<String>,
+    ignore_attributes: &FastHashSet<String>,
+    ignore_kwargs: &FastHashSet<String>,
+    default_ftl_file: &Path,
+    cache: Option<&CacheFile>,
+) -> Result<(CodeExtraction, Vec<CacheUpdate>)> {
+    let exclude_matcher = build_exclude_matcher(path, exclude_dirs)?;
+    let py_files = find_py_files(path, &exclude_matcher);
+    let py_files_with_keys = AtomicUsize::new(0);
     let parse_options = ParseOptions {
-        i18n_keys: &i18n_keys,
-        i18n_keys_prefix: &i18n_keys_prefix,
-        ignore_attributes: &ignore_attributes,
-        ignore_kwargs: &ignore_kwargs,
+        i18n_keys,
+        i18n_keys_prefix,
+        ignore_attributes,
+        ignore_kwargs,
         default_ftl_file,
     };
 
@@ -480,7 +555,7 @@ pub(crate) fn extract_fluent_keys(
             || (FastHashMap::default(), Vec::new(), Vec::new()),
             |(mut acc, mut diagnostics, mut updates), file| {
                 let (keys, mut file_diagnostics, cache_update) =
-                    extract_from_file(file, parse_options, cache.as_ref());
+                    extract_from_file(file, parse_options, cache);
 
                 if !keys.is_empty() {
                     py_files_with_keys.fetch_add(1, Ordering::Relaxed);
@@ -528,22 +603,6 @@ pub(crate) fn extract_fluent_keys(
             },
         );
 
-    if let Some(mut cache) = cache
-        && !cache_updates.is_empty()
-    {
-        for update in cache_updates {
-            match update {
-                CacheUpdate::Upsert(path, cached_file) => {
-                    cache.files.insert(path, cached_file);
-                }
-                CacheUpdate::Remove(path) => {
-                    cache.files.remove(&path);
-                }
-            }
-        }
-        save_cache(&cache_file_path, &cache);
-    }
-
     // Every field takes part, so the order (and the full `Extraction aborted` text) is the
     // same on every run once the messages themselves are deterministic.
     diagnostics.sort_by(|a, b| {
@@ -554,12 +613,15 @@ pub(crate) fn extract_fluent_keys(
             .then_with(|| a.locations.cmp(&b.locations))
     });
 
-    Ok(CodeExtraction {
-        keys: fluent_keys,
-        diagnostics,
-        py_files_count: py_files.len(),
-        py_files_with_keys: py_files_with_keys.load(Ordering::Relaxed),
-    })
+    Ok((
+        CodeExtraction {
+            keys: fluent_keys,
+            diagnostics,
+            py_files_count: py_files.len(),
+            py_files_with_keys: py_files_with_keys.load(Ordering::Relaxed),
+        },
+        cache_updates,
+    ))
 }
 
 pub fn kwargs_from_key(fluent_key: &FluentKey) -> Vec<String> {
@@ -1446,6 +1508,7 @@ i18n.get("ok")
                 &PathBuf::from("_default.ftl"),
             ),
             files: FastHashMap::default(),
+            locales: FastHashMap::default(),
         };
         let (_, _, update) = super::extract_from_file(&py_file, i18n_options(), Some(&cache));
         let Some(super::CacheUpdate::Upsert(cache_key, cached_file)) = update else {

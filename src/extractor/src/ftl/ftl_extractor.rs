@@ -1,7 +1,16 @@
-use crate::ftl::code_extractor::{extract_fluent_keys, sort_fluent_keys_by_path};
+use crate::ftl::cache::{
+    CacheFile, CachedFtlFile, CachedLocale, file_cache_key, ftl_file_states, locale_inputs,
+    save_cache,
+};
+use crate::ftl::code_extractor::{
+    CodeExtraction, apply_cache_updates, extract_fluent_keys_with_cache, open_extraction_cache,
+    sort_fluent_keys_by_path,
+};
 use crate::ftl::consts::{CommentsKeyModes, LineEndings};
 use crate::ftl::diagnostics::{CodeLocation, ExtractionDiagnostic};
-use crate::ftl::ftl_importer::{DuplicateKey, ImportResult, Originals, import_ftl_from_dir};
+use crate::ftl::ftl_importer::{
+    DuplicateKey, ImportResult, Originals, import_ftl_paths, locale_ftl_files,
+};
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
 use crate::ftl::process::kwargs_extractor::{extract_kwargs_without, simple_message_variables};
@@ -10,7 +19,9 @@ use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
 use common::write_atomically;
 use log::{debug, info, warn};
-use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::{
+    IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
+};
 use smallvec::SmallVec;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -49,30 +60,82 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
         statistics.init_lang(lang);
     }
 
+    // Loaded once and only read while the code and the locales are scanned; the updates of
+    // both are applied afterwards and the file is written at most once.
+    let mut cache = config.cache.then(|| {
+        open_extraction_cache(
+            &config.i18n_keys,
+            &config.i18n_keys_prefix,
+            &config.exclude_dirs,
+            &config.ignore_attributes,
+            &config.ignore_kwargs,
+            &config.default_ftl_file,
+            config.cache_path.as_deref(),
+            config.clear_cache,
+        )
+    });
+    let cache_file = cache.as_ref().map(|(_, cache)| cache);
+
     // The Python sources and the `.ftl` files are independent and both only read, so they are
     // scanned at the same time. Errors keep their order: a problem in the Python sources is
     // reported before one in the `.ftl` files, as if the import had not run.
     let start = std::time::Instant::now();
     let (extraction, imports) = rayon::join(
         || {
-            let extraction = extract_fluent_keys(
+            let extraction = extract_fluent_keys_with_cache(
                 &config.code_path,
-                config.i18n_keys.clone(),
-                config.i18n_keys_prefix.clone(),
+                &config.i18n_keys,
+                &config.i18n_keys_prefix,
                 &config.exclude_dirs,
-                config.ignore_attributes.clone(),
-                config.ignore_kwargs.clone(),
+                &config.ignore_attributes,
+                &config.ignore_kwargs,
                 &config.default_ftl_file,
-                config.cache,
-                config.cache_path.as_deref(),
-                config.clear_cache,
+                cache_file,
             );
             info!(target: "extractor::ftl", "FTL Extraction completed in {:.3?}s.", start.elapsed().as_secs_f64());
             extraction
         },
-        || import_languages(&config),
+        || import_languages(&config, cache_file),
     );
-    let extraction = extraction?;
+    let (extraction, code_cache_updates) = extraction?;
+
+    // The Python files are cached even when the run stops below, so the next run does not
+    // parse them again.
+    let mut cache_changed = cache
+        .as_mut()
+        .is_some_and(|(_, cache)| apply_cache_updates(cache, code_cache_updates));
+
+    let processed = process_languages(
+        &config,
+        extraction,
+        imports,
+        cache.as_ref(),
+        &mut statistics,
+    );
+
+    if let Some((cache_file_path, cache)) = &mut cache {
+        if let Ok(records) = &processed {
+            cache_changed |= apply_locale_records(cache, records);
+        }
+        if cache_changed {
+            save_cache(cache_file_path, cache);
+        }
+    }
+    processed?;
+
+    info!(target: "extractor::ftl", "FTL Processing completed in {:.3?}s.", start.elapsed().as_secs_f64());
+    Ok(statistics)
+}
+
+/// Checks the scanned code, finishes the imports and processes every language; returns what
+/// the cache should now hold for each locale.
+fn process_languages(
+    config: &ExtractConfig,
+    extraction: CodeExtraction,
+    imports: Result<Vec<LanguageImport>>,
+    cache: Option<&(PathBuf, CacheFile)>,
+    statistics: &mut ExtractionStatistics,
+) -> Result<Vec<(String, LocaleRecord)>> {
     statistics.py_files_count += extraction.py_files_with_keys;
 
     // Abort before touching any .ftl file: keys from an unparseable file would otherwise look
@@ -83,45 +146,133 @@ pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
     statistics.ftl_in_code_keys_count = in_code_fluent_keys.len();
     log_kwargs_unknown(&in_code_fluent_keys);
 
-    let imports = imports?;
-    let results: Result<Vec<ExtractionStatistics>> = imports
+    let mut imports = imports?;
+
+    // A locale whose files are as recorded is skipped when the code asks for the same thing as
+    // then; otherwise it is imported now, before any locale is processed.
+    let inputs = cache.map(|_| {
+        locale_inputs(
+            &in_code_fluent_keys,
+            &config.comment_keys_mode,
+            &config.line_endings,
+        )
+    });
+    imports
+        .par_iter_mut()
+        .filter(|imported| {
+            imported.stored.is_none()
+                && imported
+                    .recorded
+                    .as_ref()
+                    .is_none_or(|recorded| Some(recorded.inputs) != inputs)
+        })
+        .try_for_each(|imported| -> Result<()> {
+            imported.stored = Some(import_ftl_paths(
+                &imported.locale_dir,
+                &imported.lang,
+                &imported.paths,
+                &mut imported.statistics,
+            )?);
+            Ok(())
+        })?;
+    check_duplicates(&imports)?;
+
+    let results: Result<Vec<(ExtractionStatistics, String, LocaleRecord)>> = imports
         .into_par_iter()
         .map(|imported| {
             let LanguageImport {
                 lang,
+                locale_dir,
+                paths,
+                file_states,
+                recorded,
                 stored,
-                originals,
                 mut statistics,
-                ..
             } = imported;
+            let locale_key = file_cache_key(&locale_dir);
+
+            let Some((stored, originals, _)) = stored else {
+                let recorded = recorded.expect("a locale is only left unread when recorded");
+                debug!(target: "extractor::ftl", "Unchanged {}: skipped.", locale_dir.display());
+                *statistics.ftl_files_count.get_mut(&lang).unwrap() += paths.len();
+                *statistics.ftl_stored_keys_count.get_mut(&lang).unwrap() +=
+                    recorded.stored_keys_count;
+                return Ok((statistics, locale_key, LocaleRecord::Keep));
+            };
 
             process_language(
                 &lang,
                 stored,
                 &originals,
                 &in_code_fluent_keys,
-                &config,
+                config,
                 &mut statistics,
             )?;
 
-            Ok(statistics)
+            // Only a run that changed nothing is recorded: then the next run with the same
+            // inputs and files would change nothing either.
+            let record = match (inputs, file_states) {
+                (Some(inputs), Some(files)) if changed_nothing(&statistics, &lang) => {
+                    LocaleRecord::Record(CachedLocale {
+                        inputs,
+                        files,
+                        stored_keys_count: statistics.ftl_stored_keys_count[&lang],
+                    })
+                }
+                _ => LocaleRecord::Remove,
+            };
+            Ok((statistics, locale_key, record))
         })
         .collect();
-
     let results = results?;
 
     if config.leak_memory {
         std::mem::forget(in_code_fluent_keys);
     }
 
-    info!(target: "extractor::ftl", "FTL Processing completed in {:.3?}s.", start.elapsed().as_secs_f64());
-
-    // Merge statistics back into the main object
-    for stat in results {
+    let mut records = Vec::with_capacity(results.len());
+    for (stat, locale_key, record) in results {
         statistics.merge(stat);
+        records.push((locale_key, record));
     }
+    Ok(records)
+}
 
-    Ok(statistics)
+/// Whether processing `lang` added, updated or commented out nothing and left every file as
+/// it was (or, with `dry_run`, would have).
+fn changed_nothing(statistics: &ExtractionStatistics, lang: &str) -> bool {
+    statistics.ftl_keys_added[lang] == 0
+        && statistics.ftl_keys_updated[lang] == 0
+        && statistics.ftl_keys_commented[lang] == 0
+        && statistics.ftl_files_changed.is_empty()
+}
+
+/// What the cache should hold for a locale after a run.
+enum LocaleRecord {
+    /// The locale was skipped; its record stays.
+    Keep,
+    /// The run changed nothing in the locale.
+    Record(CachedLocale),
+    /// The run changed the locale, or the cache is off.
+    Remove,
+}
+
+/// Applies the locale records of a run; returns whether the cache changed.
+fn apply_locale_records(cache: &mut CacheFile, records: &[(String, LocaleRecord)]) -> bool {
+    let mut changed = false;
+    for (locale_key, record) in records {
+        match record {
+            LocaleRecord::Keep => {}
+            LocaleRecord::Record(locale) => {
+                if cache.locales.get(locale_key) != Some(locale) {
+                    cache.locales.insert(locale_key.clone(), locale.clone());
+                    changed = true;
+                }
+            }
+            LocaleRecord::Remove => changed |= cache.locales.remove(locale_key).is_some(),
+        }
+    }
+    changed
 }
 
 /// One verbose line per key whose variables cannot be verified because some call passes
@@ -244,44 +395,77 @@ fn check_extraction_diagnostics(
     bail!(message)
 }
 
-/// The stored `.ftl` files of one language, imported but not yet processed.
+/// The `.ftl` files of one language, listed and usually imported, not yet processed.
 struct LanguageImport {
     lang: String,
-    stored: ImportResult,
-    originals: Originals,
-    duplicates: Vec<DuplicateKey>,
+    locale_dir: PathBuf,
+    paths: Vec<PathBuf>,
+    /// With the cache on, the files as stat-ed before they were read.
+    file_states: Option<Vec<CachedFtlFile>>,
+    /// The cached record of the locale, when its files are the ones it describes.
+    recorded: Option<CachedLocale>,
+    /// `None` while the locale is left unread because it is recorded.
+    stored: Option<(ImportResult, Originals, Vec<DuplicateKey>)>,
     statistics: ExtractionStatistics,
 }
 
-/// Imports the `.ftl` files of every language before any language is processed, so that a
-/// locale which must not be written (a syntax error, a key defined more than once) stops the
-/// run while every file of every locale is still as it was.
-fn import_languages(config: &ExtractConfig) -> Result<Vec<LanguageImport>> {
-    let imports = config
+/// Lists the `.ftl` files of every language and imports them, except for a locale whose files
+/// are exactly those of its cache record: whether it can be skipped depends on the code, which
+/// is scanned meanwhile, so it is imported later if it cannot.
+fn import_languages(
+    config: &ExtractConfig,
+    cache: Option<&CacheFile>,
+) -> Result<Vec<LanguageImport>> {
+    config
         .languages
         .par_iter()
         .map(|lang| {
             let mut statistics = ExtractionStatistics::new();
             statistics.init_lang(lang);
-            let (stored, originals, duplicates) =
-                import_ftl_from_dir(&config.locales_path, lang, &mut statistics)?;
+            let (locale_dir, entries) = locale_ftl_files(&config.locales_path, lang)?;
+            let file_states = cache.map(|_| ftl_file_states(&locale_dir, &entries));
+            let paths: Vec<PathBuf> = entries.into_iter().map(|(path, _)| path).collect();
+            let recorded = cache.zip(file_states.as_ref()).and_then(|(cache, files)| {
+                cache
+                    .locales
+                    .get(&file_cache_key(&locale_dir))
+                    .filter(|recorded| recorded.files == *files)
+                    .cloned()
+            });
+            let stored = if recorded.is_some() {
+                None
+            } else {
+                Some(import_ftl_paths(
+                    &locale_dir,
+                    lang,
+                    &paths,
+                    &mut statistics,
+                )?)
+            };
             Ok(LanguageImport {
                 lang: lang.clone(),
+                locale_dir,
+                paths,
+                file_states,
+                recorded,
                 stored,
-                originals,
-                duplicates,
                 statistics,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
 
+/// Stops the run when a locale defines a name more than once, so that no locale is written
+/// while one of them must not be.
+fn check_duplicates(imports: &[LanguageImport]) -> Result<()> {
     // Languages in the configured order, keys sorted by name within each language.
     let duplicates: Vec<&DuplicateKey> = imports
         .iter()
-        .flat_map(|imported| imported.duplicates.iter())
+        .filter_map(|imported| imported.stored.as_ref())
+        .flat_map(|(_, _, duplicates)| duplicates.iter())
         .collect();
     if duplicates.is_empty() {
-        return Ok(imports);
+        return Ok(());
     }
 
     let noun = if duplicates.len() == 1 {
@@ -997,7 +1181,7 @@ i18n.page.title(_path="pages/main.ftl")
         assert_eq!(first_stats.ftl_keys_added["en"], 2);
         assert!(
             cache_path
-                .join(format!("extract-{}-v4.bin", env!("CARGO_PKG_VERSION")))
+                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
                 .exists()
         );
 
@@ -1021,6 +1205,214 @@ i18n.page.title(_path="pages/main.ftl")
         assert_eq!(second_stats.ftl_in_code_keys_count, 2);
         assert_eq!(second_stats.ftl_keys_added["en"], 0);
         assert_eq!(second_stats.ftl_keys_updated["en"], 0);
+    }
+
+    fn cached_config(code_path: &Path, locales_path: &Path, cache_path: &Path) -> ExtractConfig {
+        let mut cfg = config(code_path.to_path_buf(), locales_path.to_path_buf());
+        cfg.languages = vec!["en".to_string(), "uk".to_string()];
+        cfg.cache = true;
+        cfg.cache_path = Some(cache_path.to_path_buf());
+        cfg
+    }
+
+    /// Writes `content` over `path` and gives the file the modification time `modified`.
+    fn write_with_mtime(path: &Path, content: &str, modified: std::time::SystemTime) {
+        fs::write(path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_extract_skips_a_locale_that_nothing_changed() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"hello\")\ni18n.get(\"world\")\n",
+        )
+        .unwrap();
+
+        // The first run writes the locales, the second finds nothing to do and records them.
+        let first = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(first.ftl_keys_added["en"], 2);
+        let second = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(second.ftl_keys_added["en"], 0);
+        assert_eq!(second.ftl_stored_keys_count["en"], 2);
+
+        // A file the size and age of the recorded one is not read again: this one would not
+        // even parse.
+        let en_file = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+        let original = fs::read_to_string(&en_file).unwrap();
+        let modified = fs::metadata(&en_file).unwrap().modified().unwrap();
+        let unparseable = "=".repeat(original.len());
+        write_with_mtime(&en_file, &unparseable, modified);
+
+        let third = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(third.ftl_files_count, second.ftl_files_count);
+        assert_eq!(third.ftl_stored_keys_count, second.ftl_stored_keys_count);
+        assert_eq!(third.ftl_keys_added["en"], 0);
+        assert_eq!(fs::read_to_string(&en_file).unwrap(), unparseable);
+
+        // A new key in the code makes every locale be read and processed again.
+        write_with_mtime(&en_file, &original, modified);
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"hello\")\ni18n.get(\"world\")\ni18n.get(\"new\")\n",
+        )
+        .unwrap();
+        let fourth = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(fourth.ftl_keys_added["en"], 1);
+        assert_eq!(fourth.ftl_keys_added["uk"], 1);
+        assert!(fs::read_to_string(&en_file).unwrap().contains("new = new"));
+    }
+
+    #[test]
+    fn test_extract_reads_a_recorded_locale_again_when_its_files_change() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"hello\")\ni18n.get(\"world\")\n",
+        )
+        .unwrap();
+        extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+
+        // A key deleted by hand comes back; the untouched locale is left alone.
+        let en_file = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+        let later = fs::metadata(&en_file).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(10);
+        write_with_mtime(&en_file, "hello = Hello\n", later);
+        let stats = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(stats.ftl_keys_added["en"], 1);
+        assert_eq!(stats.ftl_keys_added["uk"], 0);
+        assert!(
+            fs::read_to_string(&en_file)
+                .unwrap()
+                .contains("world = world")
+        );
+
+        // A file added to the locale is noticed too.
+        let extra = locales_path.join("uk").join("extra.ftl");
+        fs::write(&extra, "extra = Extra\n").unwrap();
+        let stats = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(stats.ftl_files_count["uk"], 2);
+        assert_eq!(stats.ftl_keys_commented["uk"], 1);
+    }
+
+    #[test]
+    fn test_extract_with_cache_writes_nothing_when_a_locale_has_duplicates() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::write(code_path.join("app.py"), "i18n.get(\"hello\")\n").unwrap();
+        extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+
+        // `en` is recorded and its files are untouched, but the code now asks for more, so it
+        // is read again; the duplicate in `uk` must still stop the run before `en` is written.
+        let en_file = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+        let en_before = fs::read_to_string(&en_file).unwrap();
+        fs::write(locales_path.join("uk").join("extra.ftl"), "hello = Again\n").unwrap();
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"hello\")\ni18n.get(\"new\")\n",
+        )
+        .unwrap();
+
+        let error = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap_err();
+        assert!(
+            error.to_string().contains("no .ftl files were written"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&en_file).unwrap(), en_before);
+    }
+
+    #[test]
+    fn test_extract_with_cache_keeps_warning_about_unused_keys() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(locales_path.join("en")).unwrap();
+        fs::create_dir_all(locales_path.join("uk")).unwrap();
+        fs::write(code_path.join("app.py"), "i18n.get(\"hello\")\n").unwrap();
+        for lang in ["en", "uk"] {
+            fs::write(
+                locales_path.join(lang).join(DEFAULT_FTL_FILENAME),
+                "hello = hello\n\nobsolete = Obsolete\n",
+            )
+            .unwrap();
+        }
+
+        // A locale with a key to warn about is never recorded, so every run warns again.
+        for _ in 0..3 {
+            let mut cfg = cached_config(&code_path, &locales_path, &cache_path);
+            cfg.comment_keys_mode = CommentsKeyModes::Warn;
+            let stats = extract(cfg).unwrap();
+            assert_eq!(stats.ftl_keys_commented["en"], 1);
+            assert_eq!(stats.ftl_stored_keys_count["en"], 2);
+        }
+    }
+
+    #[test]
+    fn test_extract_saves_the_python_cache_when_the_run_stops() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(locales_path.join("en")).unwrap();
+        fs::write(code_path.join("app.py"), "i18n.get(\"hello\")\n").unwrap();
+        fs::write(
+            locales_path.join("en").join(DEFAULT_FTL_FILENAME),
+            "hello = One\nhello = Two\n",
+        )
+        .unwrap();
+
+        let mut cfg = cached_config(&code_path, &locales_path, &cache_path);
+        cfg.languages = vec!["en".to_string()];
+        assert!(extract(cfg).is_err());
+        assert!(
+            cache_path
+                .join(format!("extract-{}-v5.bin", env!("CARGO_PKG_VERSION")))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn test_extract_does_not_record_a_dry_run_that_would_change_files() {
+        let temp = TempDir::new().unwrap();
+        let code_path = temp.path().join("code");
+        let locales_path = temp.path().join("locales");
+        let cache_path = temp.path().join("cache");
+        fs::create_dir_all(&code_path).unwrap();
+        fs::create_dir_all(locales_path.join("en")).unwrap();
+        fs::create_dir_all(locales_path.join("uk")).unwrap();
+        fs::write(code_path.join("app.py"), "i18n.get(\"hello\")\n").unwrap();
+
+        for _ in 0..2 {
+            let mut cfg = cached_config(&code_path, &locales_path, &cache_path);
+            cfg.dry_run = true;
+            let stats = extract(cfg).unwrap();
+            assert_eq!(stats.ftl_keys_added["en"], 1);
+        }
+        let stats = extract(cached_config(&code_path, &locales_path, &cache_path)).unwrap();
+        assert_eq!(stats.ftl_keys_added["en"], 1);
+        assert!(locales_path.join("en").join(DEFAULT_FTL_FILENAME).exists());
     }
 
     #[test]

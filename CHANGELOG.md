@@ -6,7 +6,7 @@
 
 `ftl extract` is faster again, most of all on projects where few modules call i18n. A project with 20 modules that
 call i18n and 400 that do not goes from 21 to 10 ms; a single file with 500 keys goes from 1.2 to 0.7 ms; 2000 keys
-in 10 locales go from 9.7 to 8.1 ms. Where the time went:
+in 10 locales go from 9.7 to 7.9 ms. Where the time went:
 
 - A Python file is parsed only when one of `i18n-keys` appears in it as a whole word. The check used to look for the
   key anywhere, so the default key `L` sent nearly every file (`List`, `Literal`, `LOG`) to the parser. Prefixes are
@@ -19,6 +19,8 @@ in 10 locales go from 9.7 to 8.1 ms. Where the time went:
 - The keys of the first Python file on each thread are taken over as they are, instead of being inserted one by one.
 - A stored message of text and `{ $variable }` placeables only, the usual case, is compared with the code without
   walking its references.
+- Each locale is compared with the code in one pass: a key found in code is looked up once instead of several times,
+  and the keys to comment out are moved out of the stored entries instead of being copied.
 - Generated `.ftl` text that already has the configured line endings is no longer copied twice to normalize them.
 
 ### Internal

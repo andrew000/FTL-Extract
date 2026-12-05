@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `ftl extract --cache` is gone: the cache is on by default, so the flag did nothing unless it overrode
+  `cache = false` in `pyproject.toml`. It now fails with clap's `unexpected argument` error. `--no-cache`,
+  `--cache-path` and `--clear-cache` stay; the last two still turn the cache on over `cache = false`.
+
 ### Behavior changes
 
 - The cache is on by default for `ftl extract` and the code-aware `ftl check` checks. Turn it off with `--no-cache`
-  or `cache = false` in `pyproject.toml`; `--cache` overrides `cache = false`.
+  or `cache = false` in `pyproject.toml`; `--cache-path` and `--clear-cache` turn it back on over `cache = false`.
 - Without `cache-path`, the cache goes to `.ftl-extract-cache/` next to `pyproject.toml` instead of the current
   directory, so running `ftl` from a subdirectory reuses it. Without `pyproject.toml` it stays in the current
   directory. The directory gets a `.gitignore` that ignores everything in it.
@@ -25,7 +31,7 @@ in 10 locales go from 9.7 to 7.4 ms. Where the time went:
   `ignore` crate's walker. The rules are unchanged: `exclude-dirs`, `.gitignore` files inside the code path, `*.py`
   files only, hidden files and directories skipped unless a rule asks for them. A `.gitignore` is now found in the
   directory listing instead of being opened in every directory, which on Windows cost a failed open each.
-- Without `cache = true`, the keys of each Python file are no longer converted for a cache that is not written.
+- With the cache off, the keys of each Python file are no longer converted for a cache that is not written.
 - The keys of the first Python file on each thread are taken over as they are, instead of being inserted one by one.
 - A stored message of text and `{ $variable }` placeables only, the usual case, is compared with the code without
   walking its references.
@@ -35,11 +41,11 @@ in 10 locales go from 9.7 to 7.4 ms. Where the time went:
 - The `.ftl` files of a locale are listed with the standard library instead of the `ignore` crate's walker, which
   opened `.ignore` and `.gitignore` in every directory. The rules are unchanged. `ftl check` and `ftl stub` list
   `.ftl` files the same way.
-- With `--cache`, a locale is not read at all when the last run left it unchanged and neither its `.ftl` files nor
+- With the cache on, a locale is not read at all when the last run left it unchanged and neither its `.ftl` files nor
   the keys found in code changed since. A project with 100 modules and 2000 keys in 5 locales goes from 7.9 to
-  2.2 ms with `--cache` when nothing changed, and from 7.8 to 7.3 ms when the code asks for a new key. A locale is
+  2.2 ms with the cache when nothing changed, and from 7.8 to 7.3 ms when the code asks for a new key. A locale is
   skipped from the run after one that found nothing to do in it.
-- With `--cache`, the cache file is read while the code and the locales are listed, instead of before, and the keys
+- With the cache on, the cache file is read while the code and the locales are listed, instead of before, and the keys
   of an unchanged Python file are rebuilt from it with their paths shared instead of copied for every key.
   The cache schema is now `v5`, so the first run after the upgrade starts from an empty cache.
 - `ftl check` is faster: a project with 100 modules and 2000 keys in 5 locales goes from 64 to 40 ms for all

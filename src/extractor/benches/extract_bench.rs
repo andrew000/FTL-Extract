@@ -132,7 +132,7 @@ fn bench_sparse_project_420files_5langs(c: &mut Criterion) {
     });
 }
 
-/// `project_100files_5langs` with `--cache`, after a run that found nothing to do: the Python
+/// `project_100files_5langs` with the cache on, after a run that found nothing to do: the Python
 /// files and every locale are skipped.
 fn bench_project_100files_5langs_cached(c: &mut Criterion) {
     bench_extract_cached(c, "project_100files_5langs_cached", false);

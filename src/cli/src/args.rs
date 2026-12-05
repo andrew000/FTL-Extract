@@ -87,12 +87,7 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
-        /// Cache extraction results between runs (the default; overrides `cache = false` in
-        /// pyproject.toml)
-        #[arg(long, default_value_t = false, conflicts_with = "no_cache")]
-        cache: bool,
-
-        /// Do not read or write the extraction cache
+        /// Do not read or write the extraction cache (it is on by default)
         #[arg(long, default_value_t = false)]
         no_cache: bool,
 

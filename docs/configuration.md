@@ -53,7 +53,7 @@ ftl config sample --command check
 | `comment-keys-mode`        | `"comment"`, `"warn"` | `"comment"`      | `--comment-keys-mode`            |
 | `line-endings`             | `"default"`, `"lf"`, `"cr"`, `"crlf"` | `"default"` | `--line-endings`         |
 | `dry-run`                  | bool            | `false`                | `--dry-run`                      |
-| `cache`                    | bool            | `true`                 | `--cache`, `--no-cache`          |
+| `cache`                    | bool            | `true`                 | `--no-cache`                     |
 | `cache-path`               | path            | `.ftl-extract-cache/` next to `pyproject.toml` | `--cache-path` |
 | `clear-cache`              | bool            | `false`                | `--clear-cache`                  |
 | `allow-parse-errors`       | bool            | `false`                | `--allow-parse-errors`           |

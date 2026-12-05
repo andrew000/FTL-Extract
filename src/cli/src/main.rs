@@ -84,7 +84,6 @@ fn main() -> ExitCode {
             comment_keys_mode,
             line_endings,
             dry_run,
-            cache,
             no_cache,
             cache_path,
             clear_cache,
@@ -203,10 +202,9 @@ fn main() -> ExitCode {
                 line_endings,
                 dry_run: dry_run || pyproject.dry_run.unwrap_or(false),
                 // On unless `--no-cache`, or `cache = false` in pyproject.toml without a flag
-                // that asks for the cache.
+                // that needs the cache (`--cache-path`, `--clear-cache`).
                 cache: !no_cache
-                    && (cache
-                        || cache_path.is_some()
+                    && (cache_path.is_some()
                         || clear_cache
                         || pyproject.cache.unwrap_or(true)
                         || pyproject.clear_cache.unwrap_or(false)),

@@ -806,7 +806,7 @@ fn write_results(
             let diff = (changed && config.diff).then(|| FtlFileDiff {
                 path: full_path.clone(),
                 old: original.cloned(),
-                new: ftl_content,
+                new: Some(ftl_content),
             });
             Ok(changed.then_some((full_path, diff)))
         })
@@ -849,7 +849,7 @@ fn write_results(
 ///
 /// `s` is returned as is when it already uses only the requested ending, the usual case since
 /// the serializer writes `\n`; otherwise it is rewritten in one pass.
-fn normalize_line_endings(s: String, line_endings: &LineEndings) -> String {
+pub(crate) fn normalize_line_endings(s: String, line_endings: &LineEndings) -> String {
     let bytes = s.as_bytes();
     match line_endings {
         LineEndings::Default => s,
@@ -1033,7 +1033,7 @@ mod tests {
             diff.unified_diff("locales/en/menu.ftl"),
             format!(
                 "--- /dev/null\n+++ b/locales/en/menu.ftl\n@@ -0,0 +1 @@\n+{}",
-                diff.new
+                diff.new.as_deref().unwrap()
             )
         );
         cfg.diff = false;

@@ -25,6 +25,7 @@ use extractor::ftl::consts::{
     DEFAULT_I18N_KEYS, DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
 };
 use extractor::ftl::ftl_extractor::{ExtractConfig, extract};
+use extractor::ftl::rename::{RenameConfig, rename};
 use extractor::ftl::utils::FastHashSet;
 use log::{error, info, warn};
 use mimalloc::MiMalloc;
@@ -497,6 +498,167 @@ fn main() -> ExitCode {
             }
             Some(start_time.elapsed())
         }
+        Some(Commands::Rename {
+            old_key,
+            new_key,
+            to,
+            code_path,
+            locales_path,
+            language,
+            rewrite_attribute_calls,
+            dry_run,
+            diff,
+        }) => {
+            let config_source = project_config.as_ref();
+            let extract_pyproject = config_source
+                .and_then(|loaded| loaded.config.extract.clone())
+                .unwrap_or_default();
+            let rename_pyproject = config_source
+                .and_then(|loaded| loaded.config.rename.clone())
+                .unwrap_or_default();
+            let base_dir = config_source
+                .map(|loaded| loaded.base_dir.as_path())
+                .unwrap_or_else(|| Path::new("."));
+            let code_path = match resolve_required_path(
+                code_path,
+                extract_pyproject.code_path,
+                base_dir,
+                "Missing code path. Pass --code-path or set tool.ftl-extract.extract.code-path",
+            ) {
+                Ok(path) => path,
+                Err(e) => return config_error(e),
+            };
+            let locales_path = match resolve_required_path(
+                locales_path,
+                extract_pyproject.locales_path,
+                base_dir,
+                "Missing locales path. Pass --locales-path or set tool.ftl-extract.extract.locales-path",
+            ) {
+                Ok(path) => path,
+                Err(e) => return config_error(e),
+            };
+            let line_endings = match cli_or_config_enum(
+                None::<LineEndings>,
+                extract_pyproject.line_endings,
+                "line-endings",
+            ) {
+                Ok(line_endings) => line_endings.unwrap_or(LineEndings::Default),
+                Err(e) => return config_error(e),
+            };
+
+            let mut i18n_keys: FastHashSet<String> = FastHashSet::from_iter(
+                extract_pyproject
+                    .i18n_keys
+                    .unwrap_or_else(|| DEFAULT_I18N_KEYS.iter().cloned().collect()),
+            );
+            i18n_keys.extend(extract_pyproject.i18n_keys_append.unwrap_or_default());
+            let mut exclude_dirs: FastHashSet<String> = FastHashSet::from_iter(
+                extract_pyproject
+                    .exclude_dirs
+                    .unwrap_or_else(|| DEFAULT_EXCLUDE_DIRS.iter().cloned().collect()),
+            );
+            exclude_dirs.extend(extract_pyproject.exclude_dirs_append.unwrap_or_default());
+            let mut ignore_attributes: FastHashSet<String> = FastHashSet::from_iter(
+                extract_pyproject
+                    .ignore_attributes
+                    .unwrap_or_else(|| DEFAULT_IGNORE_ATTRIBUTES.iter().cloned().collect()),
+            );
+            ignore_attributes.extend(
+                extract_pyproject
+                    .ignore_attributes_append
+                    .unwrap_or_default(),
+            );
+
+            if let Some(locale) = language
+                .iter()
+                .find(|locale| !locales_path.join(locale).is_dir())
+            {
+                return config_error(anyhow::anyhow!(
+                    "Locale `{locale}` does not exist in {}",
+                    locales_path.display()
+                ));
+            }
+
+            info!(target: "cli", "Code path: {}", code_path.display());
+            info!(target: "cli", "Locales path: {}", locales_path.display());
+
+            let config = RenameConfig {
+                old_key,
+                new_key,
+                to,
+                code_path,
+                locales_path,
+                languages: language,
+                i18n_keys,
+                i18n_keys_prefix: FastHashSet::from_iter(
+                    extract_pyproject.i18n_keys_prefix.unwrap_or_default(),
+                ),
+                exclude_dirs,
+                ignore_attributes,
+                ignore_kwargs: FastHashSet::from_iter(
+                    extract_pyproject
+                        .ignore_kwargs
+                        .unwrap_or_else(|| DEFAULT_IGNORE_KWARGS.iter().cloned().collect()),
+                ),
+                default_ftl_file: extract_pyproject
+                    .default_ftl_file
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_FTL_FILENAME)),
+                line_endings,
+                rewrite_attribute_calls: rewrite_attribute_calls
+                    || rename_pyproject.rewrite_attribute_calls.unwrap_or(false),
+                dry_run,
+            };
+
+            let start_time = std::time::Instant::now();
+            match rename(&config) {
+                Ok(report) => {
+                    if diff && !report.changes.is_empty() {
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let mut out = String::new();
+                        for file in &report.changes {
+                            let path = file.path.strip_prefix(&cwd).unwrap_or(&file.path);
+                            let path = path.strip_prefix(".").unwrap_or(path);
+                            out.push_str(
+                                &file.unified_diff(&path.to_string_lossy().replace('\\', "/")),
+                            );
+                        }
+                        print!("{out}");
+                    }
+                    for warning in &report.warnings {
+                        warn!(target: "cli", "{warning}");
+                    }
+                    info!(target: "cli", "Rename statistics:");
+                    info!(target: "cli", "  - Calls in code: {}", report.code_sites);
+                    info!(target: "cli", "  - Renamed in locales: {}", list_or_none(&report.renamed_in));
+                    if !report.missing_in.is_empty() {
+                        info!(target: "cli", "  - Not defined in locales: {}", report.missing_in.join(", "));
+                    }
+                    info!(target: "cli", "  - References: {}", report.references);
+                    for deleted in report.changes.iter().filter(|change| change.new.is_none()) {
+                        info!(
+                            target: "cli",
+                            "  - {} {} (left without entries)",
+                            if dry_run { "Would delete" } else { "Deleted" },
+                            deleted.path.display()
+                        );
+                    }
+                    if dry_run {
+                        info!(target: "cli", "Dry run: {} file(s) would change", report.changes.len());
+                    } else {
+                        info!(target: "cli", "  - Files changed: {}", report.changes.len());
+                        // A move alone leaves the stub as it is.
+                        if config.old_key != config.new_key && !report.changes.is_empty() {
+                            info!(target: "cli", "Run `ftl stub` if the project keeps a stub");
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(target: "cli", "Error during rename: {:#}", e);
+                    return ExitCode::from(1);
+                }
+            }
+            Some(start_time.elapsed())
+        }
         Some(Commands::Stats {
             locales_path,
             language,
@@ -594,6 +756,15 @@ fn main() -> ExitCode {
         info!(target: "cli", "✅ Done in {:.3?}s.", elapsed.as_secs_f64());
     }
     ExitCode::SUCCESS
+}
+
+/// The names joined with commas, or `none`.
+fn list_or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// The locale others are compared with: the one asked for by name, which must exist, or else

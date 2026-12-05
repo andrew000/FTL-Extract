@@ -46,6 +46,7 @@ mimalloc = { version = "0.1" }
 rayon = { version = "1.12" }
 ruff_python_ast = { version = "0.0.23" }
 ruff_python_parser = { version = "0.0.23" }
+ruff_text_size = { version = "0.0.23" }
 rustc-hash = { version = "2.1" }
 similar = { version = "3.2" }
 serde = { version = "1.0", features = ["derive"] }

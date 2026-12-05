@@ -6,7 +6,8 @@ that file is `_default.ftl`; change it with `default-ftl-file`.
 ## Choosing a file with `_path`
 
 Pass `_path=` in the call to put a key in another file. The path is relative to the locale directory and is the same
-for every locale:
+for every locale. To move an existing message with its translations, use
+[`ftl rename KEY KEY --to FILE`](../commands/rename.md#moving-to-another-file):
 
 ```python
 i18n.get("page-title", _path="pages/main.ftl")    # en/pages/main.ftl, uk/pages/main.ftl

@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
-struct PyFile {
-    path: PathBuf,
+pub(crate) struct PyFile {
+    pub(crate) path: PathBuf,
     size: u64,
     modified_ns: u128,
 }
@@ -220,7 +220,7 @@ fn walk_py_files(
     files
 }
 
-fn find_py_files(search_path: &Path, exclude_matcher: &ExcludeMatcher) -> Vec<PyFile> {
+pub(crate) fn find_py_files(search_path: &Path, exclude_matcher: &ExcludeMatcher) -> Vec<PyFile> {
     let mut result_paths: Vec<PyFile> = Vec::new();
 
     if search_path.is_dir() {
@@ -293,7 +293,7 @@ fn read_error(file: &Path, err: &std::io::Error) -> ExtractionDiagnostic {
 /// not searched. A key counts only where it is not part of a longer ASCII identifier, so the
 /// default key `L` no longer sends every file with `List` or `LOG` to the parser. A non-ASCII
 /// neighbour counts as a boundary: the file is parsed rather than risk skipping a call.
-fn may_call_i18n_key(content: &[u8], i18n_keys: &FastHashSet<String>) -> bool {
+pub(crate) fn may_call_i18n_key(content: &[u8], i18n_keys: &FastHashSet<String>) -> bool {
     let is_identifier_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     i18n_keys.iter().any(|key| {
         memmem::find_iter(content, key.as_bytes()).any(|start| {

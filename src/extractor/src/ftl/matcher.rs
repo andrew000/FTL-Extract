@@ -9,6 +9,7 @@ use crate::ftl::ftl_path;
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use common::{IgnoreMarker, LineIndex};
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
@@ -249,6 +250,44 @@ pub(crate) struct I18nMatcher<'a> {
     pub(crate) fluent_keys: FastHashMap<String, FluentKey>,
     /// Keys built with f-strings, in source order.
     pub(crate) patterns: Vec<KeyPattern>,
+    /// The key whose call sites are recorded in `sites`, for `ftl rename`. `None` for `extract`
+    /// and `check`, which need no source ranges.
+    site_key: Option<&'a str>,
+    /// The calls that name `site_key`, in source order.
+    pub(crate) sites: Vec<KeySite>,
+}
+
+/// How a call names its key, with the source ranges `ftl rename` replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeySiteForm {
+    /// `i18n.get("key")`: the string literal, prefix and quotes included. `None` for implicitly
+    /// concatenated literals (`"a" "b"`), which cannot be replaced as one.
+    Literal(Option<TextRange>),
+    /// `i18n.get(f"key")`, an f-string without placeholders.
+    FString(TextRange),
+    /// `i18n.menu.title()`: the identifier of each segment of the key, in order.
+    Attributes(Vec<TextRange>),
+}
+
+/// The `_path=` keyword of a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PathArgument {
+    /// A string literal: its range, prefix and quotes included.
+    Literal(TextRange),
+    /// Any other expression, which `ftl` cannot read or rewrite.
+    Other,
+}
+
+/// A call that names the key `ftl rename` renames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeySite {
+    pub(crate) form: KeySiteForm,
+    pub(crate) location: CodeLocation,
+    /// The parentheses of the call and everything between them.
+    pub(crate) arguments: TextRange,
+    /// Where the last argument ends, when the call has any.
+    pub(crate) last_argument_end: Option<TextSize>,
+    pub(crate) path: Option<PathArgument>,
 }
 
 /// The key a call passes as its first positional argument.
@@ -353,7 +392,78 @@ impl<'a> I18nMatcher<'a> {
             diagnostics: Vec::new(),
             fluent_keys: FastHashMap::default(),
             patterns: Vec::new(),
+            site_key: None,
+            sites: Vec::new(),
         }
+    }
+
+    /// Records in `sites` every call that names `key`.
+    pub(crate) fn record_sites_of(mut self, key: &'a str) -> Self {
+        self.site_key = Some(key);
+        self
+    }
+
+    /// Records the call `expr` when it names the key `ftl rename` looks for.
+    fn record_site(&mut self, expr: &ruff_python_ast::ExprCall, key: &str, form: KeySiteForm) {
+        if self.site_key != Some(key) {
+            return;
+        }
+        let arguments = &expr.arguments;
+        let last_argument_end = arguments
+            .args
+            .iter()
+            .map(Ranged::end)
+            .chain(arguments.keywords.iter().map(Ranged::end))
+            .max();
+        let path = arguments
+            .keywords
+            .iter()
+            .rfind(|kw| {
+                kw.arg
+                    .as_ref()
+                    .is_some_and(|arg| arg.as_str() == consts::PATH_LITERAL)
+            })
+            .map(|kw| match kw.value.as_string_literal_expr() {
+                Some(literal) if !literal.value.is_implicit_concatenated() => {
+                    PathArgument::Literal(literal.range())
+                }
+                _ => PathArgument::Other,
+            });
+        let site = KeySite {
+            form,
+            location: self.code_location(expr),
+            arguments: arguments.range(),
+            last_argument_end,
+            path,
+        };
+        self.sites.push(site);
+    }
+
+    /// The form of the key `i18n("key")` or `i18n.get("key")` passes as a plain key.
+    fn literal_site_form(expr: &ruff_python_ast::ExprCall) -> Option<KeySiteForm> {
+        let arg = expr.arguments.find_positional(0)?;
+        if let Some(literal) = arg.as_string_literal_expr() {
+            return Some(KeySiteForm::Literal(
+                (!literal.value.is_implicit_concatenated()).then(|| literal.range()),
+            ));
+        }
+        arg.as_f_string_expr()
+            .map(|f_string| KeySiteForm::FString(f_string.range()))
+    }
+
+    /// The identifiers of the last `segments` attributes of the call's function, outermost last:
+    /// the segments of the key `i18n.menu.title()` names.
+    fn attribute_site_form(expr: &ruff_python_ast::ExprCall, segments: usize) -> KeySiteForm {
+        let mut ranges = Vec::with_capacity(segments);
+        let mut current = expr.func.as_ref();
+        while let Some(attribute) = current.as_attribute_expr()
+            && ranges.len() < segments
+        {
+            ranges.push(attribute.attr.range());
+            current = &attribute.value;
+        }
+        ranges.reverse();
+        KeySiteForm::Attributes(ranges)
     }
     #[inline]
     fn process_attribute_call(&mut self, expr: &'a ruff_python_ast::ExprCall) {
@@ -418,7 +528,14 @@ impl<'a> I18nMatcher<'a> {
     /// Adds the key `i18n("key")` or `i18n.get("key")` passes, or its pattern for an f-string.
     fn add_key_argument(&mut self, expr: &ruff_python_ast::ExprCall) {
         match key_argument(expr) {
-            Some(KeyArgument::Literal(key)) => self.add_fluent_key(expr, key),
+            Some(KeyArgument::Literal(key)) => {
+                if self.site_key == Some(key.as_str())
+                    && let Some(form) = Self::literal_site_form(expr)
+                {
+                    self.record_site(expr, &key, form);
+                }
+                self.add_fluent_key(expr, key);
+            }
             Some(KeyArgument::Pattern(pattern)) => {
                 let Some(ftl_path) = self.call_ftl_path(expr, &pattern) else {
                     return;
@@ -500,6 +617,10 @@ impl<'a> I18nMatcher<'a> {
             key.push_str(s);
         }
 
+        if self.site_key == Some(key.as_str()) {
+            let form = Self::attribute_site_form(expr, attrs.len());
+            self.record_site(expr, &key, form);
+        }
         self.add_fluent_key(expr, key);
     }
     #[inline]

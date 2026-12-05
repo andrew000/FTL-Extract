@@ -66,6 +66,7 @@ nav:
       - ftl extract: commands/extract.md
       - ftl stub: commands/stub.md
       - ftl check: commands/check.md
+      - ftl rename: commands/rename.md
       - ftl stats: commands/stats.md
       - ftl config: commands/config.md
   - Concepts:

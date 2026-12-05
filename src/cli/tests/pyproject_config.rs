@@ -49,6 +49,7 @@ fn config_sample_prints_all_command_sections() {
     assert!(stdout.contains("leak-memory = false"));
     assert!(stdout.contains("[tool.ftl-extract.stub]"));
     assert!(stdout.contains("[tool.ftl-extract.check]"));
+    assert!(stdout.contains("[tool.ftl-extract.rename]"));
 }
 
 #[test]
@@ -1493,5 +1494,143 @@ fn extract_reports_ftl_syntax_errors_with_file_and_position() {
         std::fs::read_to_string(temp.path().join("locales/en/_default.ftl")).unwrap(),
         "hello = Hello\n\nbroken = {\n    Text\n",
         "the broken file must be left untouched"
+    );
+}
+
+fn rename_project(temp: &TempDir, rename_section: &str) {
+    write(
+        &pyproject(temp),
+        &format!(
+            r#"
+[tool.ftl-extract.extract]
+code-path = "app"
+locales-path = "locales"
+{rename_section}
+"#
+        ),
+    );
+    write(&temp.path().join("app/bot.py"), "i18n.menu.title()\n");
+    write(
+        &temp.path().join("locales/en/_default.ftl"),
+        "menu-title = Menu\n",
+    );
+}
+
+#[test]
+fn rename_reads_paths_from_the_extract_section() {
+    let temp = TempDir::new().unwrap();
+    rename_project(&temp, "");
+
+    let output = ftl_in(&temp)
+        .args(["rename", "menu-title", "menu-header"])
+        .output()
+        .unwrap();
+
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app/bot.py")).unwrap(),
+        "i18n.menu.header()\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("locales/en/_default.ftl")).unwrap(),
+        "menu-header = Menu\n"
+    );
+}
+
+#[test]
+fn rename_rewrites_attribute_calls_only_when_allowed() {
+    let temp = TempDir::new().unwrap();
+    rename_project(&temp, "");
+
+    let output = ftl_in(&temp)
+        .args(["rename", "menu-title", "menu-2"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--rewrite-attribute-calls"));
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app/bot.py")).unwrap(),
+        "i18n.menu.title()\n"
+    );
+
+    let temp = TempDir::new().unwrap();
+    rename_project(
+        &temp,
+        "[tool.ftl-extract.rename]\nrewrite-attribute-calls = true",
+    );
+    let output = ftl_in(&temp)
+        .args(["rename", "menu-title", "menu-2"])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app/bot.py")).unwrap(),
+        "i18n.get(\"menu-2\")\n"
+    );
+}
+
+#[test]
+fn rename_dry_run_prints_the_diff_and_writes_nothing() {
+    let temp = TempDir::new().unwrap();
+    rename_project(&temp, "");
+
+    let output = ftl_in(&temp)
+        .args([
+            "rename",
+            "menu-title",
+            "menu-header",
+            "--to",
+            "menu.ftl",
+            "--dry-run",
+            "--diff",
+        ])
+        .output()
+        .unwrap();
+
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("+i18n.menu.header(_path=\"menu.ftl\")"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+++ b/locales/en/menu.ftl"), "{stdout}");
+    assert!(!temp.path().join("locales/en/menu.ftl").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app/bot.py")).unwrap(),
+        "i18n.menu.title()\n"
+    );
+}
+
+#[test]
+fn rename_warns_about_unknown_keys_of_its_section() {
+    let temp = TempDir::new().unwrap();
+    rename_project(&temp, "[tool.ftl-extract.rename]\nrewrite = true");
+
+    let output = ftl_in(&temp)
+        .args(["rename", "menu-title", "menu-header", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert_success(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Unknown key `tool.ftl-extract.rename.rewrite`")
+    );
+}
+
+#[test]
+fn rename_with_an_unknown_locale_exits_2() {
+    let temp = TempDir::new().unwrap();
+    rename_project(&temp, "");
+
+    let output = ftl_in(&temp)
+        .args(["rename", "menu-title", "menu-header", "-l", "uk"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("app/bot.py")).unwrap(),
+        "i18n.menu.title()\n"
     );
 }

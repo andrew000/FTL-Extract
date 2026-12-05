@@ -12,6 +12,35 @@ pub struct ExtractionStatistics {
     pub ftl_keys_commented: FastHashMap<String, usize>,
     /// `.ftl` files whose content changed, or with `dry_run` would change, sorted by path.
     pub ftl_files_changed: Vec<PathBuf>,
+    /// With [`ExtractConfig::diff`](crate::ftl::ftl_extractor::ExtractConfig::diff), the old
+    /// and new content of each file in `ftl_files_changed`, sorted by path.
+    pub ftl_diffs: Vec<FtlFileDiff>,
+}
+
+/// The content an `.ftl` file had and the content `extract` wrote, or would write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FtlFileDiff {
+    pub path: PathBuf,
+    /// `None` for a new file.
+    pub old: Option<String>,
+    pub new: String,
+}
+
+impl FtlFileDiff {
+    /// A unified diff, as `git diff` prints it, with `display_path` in the `a/` and `b/`
+    /// headers; a new file is diffed against `/dev/null`.
+    pub fn unified_diff(&self, display_path: &str) -> String {
+        let old_header = match self.old {
+            Some(_) => format!("a/{display_path}"),
+            None => "/dev/null".to_string(),
+        };
+        let new_header = format!("b/{display_path}");
+        similar::TextDiff::from_lines(self.old.as_deref().unwrap_or(""), self.new.as_str())
+            .unified_diff()
+            .context_radius(3)
+            .header(&old_header, &new_header)
+            .to_string()
+    }
 }
 
 impl ExtractionStatistics {
@@ -25,6 +54,7 @@ impl ExtractionStatistics {
             ftl_keys_added: FastHashMap::default(),
             ftl_keys_commented: FastHashMap::default(),
             ftl_files_changed: Vec::new(),
+            ftl_diffs: Vec::new(),
         }
     }
 
@@ -56,5 +86,7 @@ impl ExtractionStatistics {
         }
         self.ftl_files_changed.extend(other.ftl_files_changed);
         self.ftl_files_changed.sort_unstable();
+        self.ftl_diffs.extend(other.ftl_diffs);
+        self.ftl_diffs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
 }

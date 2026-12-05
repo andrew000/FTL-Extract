@@ -79,35 +79,44 @@ impl Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    Duplicates,
     Extraction,
     Kwargs,
     Missing,
+    Parity,
     References,
     Stale,
     Syntax,
     Untranslated,
+    Variables,
 }
 
 impl DiagnosticKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
+        Self::Duplicates,
         Self::Extraction,
         Self::Kwargs,
         Self::Missing,
+        Self::Parity,
         Self::References,
         Self::Stale,
         Self::Syntax,
         Self::Untranslated,
+        Self::Variables,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Duplicates => "duplicates",
             Self::Extraction => "extraction",
             Self::Kwargs => "kwargs",
             Self::Missing => "missing",
+            Self::Parity => "parity",
             Self::References => "references",
             Self::Stale => "stale",
             Self::Syntax => "syntax",
             Self::Untranslated => "untranslated",
+            Self::Variables => "variables",
         }
     }
 
@@ -121,15 +130,19 @@ impl DiagnosticKind {
     /// Severity a diagnostic of this kind gets unless overridden.
     ///
     /// Errors mean the application is broken or will break at runtime: invalid Fluent
-    /// syntax, dangling references, keys used in code but missing from a locale, kwargs
-    /// that do not match, and Python files that could not be analysed. Warnings mean the
-    /// catalogue is untidy: stale keys and untranslated placeholders.
+    /// syntax, keys defined twice, dangling references, keys used in code but missing from a
+    /// locale, kwargs that do not match, and Python files that could not be analysed.
+    /// Warnings mean the catalogue is untidy: stale keys, untranslated placeholders, and
+    /// locales that differ from the reference locale.
     pub fn default_severity(self) -> Severity {
         match self {
-            Self::Extraction | Self::Kwargs | Self::Missing | Self::References | Self::Syntax => {
-                Severity::Error
-            }
-            Self::Stale | Self::Untranslated => Severity::Warn,
+            Self::Duplicates
+            | Self::Extraction
+            | Self::Kwargs
+            | Self::Missing
+            | Self::References
+            | Self::Syntax => Severity::Error,
+            Self::Parity | Self::Stale | Self::Untranslated | Self::Variables => Severity::Warn,
         }
     }
 }

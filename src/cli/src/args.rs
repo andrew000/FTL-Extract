@@ -87,6 +87,10 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
+        /// Print a unified diff of every .ftl file that changes, or with --dry-run would change
+        #[arg(long, default_value_t = false)]
+        diff: bool,
+
         /// Do not read or write the extraction cache (it is on by default)
         #[arg(long, default_value_t = false)]
         no_cache: bool,
@@ -140,6 +144,11 @@ pub(crate) enum Commands {
         #[arg(short = 'l', long = "language", default_values_t = Vec::<String>::new())]
         language: Vec<String>,
 
+        /// Locale the `parity` and `variables` checks compare the others with; defaults to the
+        /// first of `languages` in `[tool.ftl-extract.extract]`
+        #[arg(long)]
+        reference_locale: Option<String>,
+
         /// Suggest translations from these locales
         #[arg(long, default_values_t = Vec::<String>::new())]
         suggest_from: Vec<String>,
@@ -151,6 +160,11 @@ pub(crate) enum Commands {
         /// Override the severity of a check, e.g. `--severity stale=error`
         #[arg(long, value_name = "CHECK=SEVERITY", default_values_t = Vec::<String>::new())]
         severity: Vec<String>,
+
+        /// Format printed to stdout: `github` turns every problem into a GitHub Actions
+        /// annotation
+        #[arg(long, value_enum)]
+        output_format: Option<CheckOutputFormat>,
 
         /// Report path for batch processing
         #[arg(long)]
@@ -175,18 +189,28 @@ pub(crate) enum ConfigCommands {
 #[derive(PartialEq, Eq, Clone, Debug, clap::ValueEnum)]
 pub(crate) enum CheckKind {
     All,
+    Duplicates,
     Kwargs,
     Missing,
+    Parity,
     References,
     Stale,
     Syntax,
     Untranslated,
+    Variables,
 }
 
 #[derive(PartialEq, Clone, Debug, clap::ValueEnum)]
 pub(crate) enum CheckReportFormat {
     Terminal,
     Json,
+}
+
+#[derive(PartialEq, Clone, Debug, clap::ValueEnum)]
+pub(crate) enum CheckOutputFormat {
+    Terminal,
+    Json,
+    Github,
 }
 
 #[derive(PartialEq, Clone, Debug, clap::ValueEnum)]

@@ -22,6 +22,7 @@ ignore.workspace = true
 log.workspace = true
 memchr.workspace = true
 rayon.workspace = true
+similar.workspace = true
 ruff_python_ast.workspace = true
 ruff_python_parser.workspace = true
 smallvec.workspace = true

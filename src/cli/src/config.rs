@@ -66,9 +66,11 @@ pub struct CheckPyprojectConfig {
     pub languages: Option<Vec<String>>,
     pub checks: Option<Vec<String>>,
     pub suggest_from: Option<Vec<String>>,
+    pub reference_locale: Option<String>,
     pub fail_on: Option<Vec<String>>,
     /// Per-check severity overrides, e.g. `severity = { stale = "error" }`.
     pub severity: Option<BTreeMap<String, String>>,
+    pub output_format: Option<String>,
     pub report_path: Option<PathBuf>,
     pub report_format: Option<String>,
 }
@@ -160,7 +162,12 @@ code-path = "app/bot"
 languages = ["uk", "pl"]
 checks = ["all"]
 suggest-from = ["en"]
+# The locale `parity` and `variables` compare the others with. Defaults to the first of
+# the extract section's `languages`.
+reference-locale = "en"
 fail-on = ["error"]
+# What stdout gets: "terminal", "json", or "github" for GitHub Actions annotations.
+output-format = "terminal"
 report-path = "reports/ftl-check"
 report-format = "json"
 
@@ -173,6 +180,9 @@ report-format = "json"
 # checks = ["untranslated"] # Does not require code-path.
 # checks = ["syntax"]       # Does not require code-path.
 # checks = ["references"]   # Does not require code-path.
+# checks = ["duplicates"]   # Does not require code-path.
+# checks = ["parity"]       # Does not require code-path; needs a reference locale.
+# checks = ["variables"]    # Does not require code-path; needs a reference locale.
 # checks = ["missing"]      # Requires code-path.
 # checks = ["stale"]        # Requires code-path.
 # checks = ["kwargs"]       # Requires code-path.

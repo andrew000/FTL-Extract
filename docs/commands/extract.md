@@ -105,6 +105,19 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
     [ERROR cli] Dry run: 1 .ftl file(s) would change
     ```
 
+`--diff`
+:   Print a unified diff of every `.ftl` file that changes, or with `--dry-run` would change, to stdout. Logs stay on
+    stderr, so the diff can be piped to `git apply` or saved as a patch. Paths are relative to the working directory:
+
+    ```diff
+    --- a/app/locales/uk/buttons.ftl
+    +++ b/app/locales/uk/buttons.ftl
+    @@ -1 +1,3 @@
+     button-ok = Гаразд
+    +
+    +button-help = button-help
+    ```
+
 `--no-cache`
 :   Neither read nor write the [extraction cache](#the-extraction-cache), which is always on otherwise. This flag is
     the only way to turn it off; `pyproject.toml` has no key for it. Cannot be combined with `--cache-path` or

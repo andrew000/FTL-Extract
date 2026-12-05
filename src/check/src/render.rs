@@ -1,6 +1,7 @@
 use crate::types::{CheckResult, Diagnostic, DiagnosticKind, Severity};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 pub fn render_check_json(result: &CheckResult) -> String {
     let diagnostics = result
@@ -144,17 +145,18 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
                     suggestion.locale, key, suggestion.value
                 );
             }
+            let (missing_label, unused_label) = kwargs_labels(diagnostic.kind);
             if !diagnostic.missing_kwargs.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  missing in code: {}",
+                    "  {missing_label}: {}",
                     diagnostic.missing_kwargs.join(", ")
                 );
             }
             if !diagnostic.unused_kwargs.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  unused in ftl: {}",
+                    "  {unused_label}: {}",
                     diagnostic.unused_kwargs.join(", ")
                 );
             }
@@ -178,6 +180,121 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
     }
 
     out
+}
+
+/// Renders every diagnostic as a GitHub Actions workflow command (`::error file=...::...`), so
+/// a job shows it on the line it points to, followed by a one-line summary.
+///
+/// `.ftl` paths in a [`CheckResult`] are relative to the locales directory, so they are joined
+/// to `locales_path`. GitHub wants paths relative to the repository root: a path under `cwd`
+/// is made relative to it, which is the root when the job runs there.
+pub fn render_check_github(result: &CheckResult, locales_path: &Path, cwd: &Path) -> String {
+    let mut out = String::new();
+    for diagnostic in &result.diagnostics {
+        let command = match diagnostic.severity {
+            Severity::Error => "error",
+            Severity::Warn => "warning",
+        };
+        let mut properties = Vec::new();
+        // The first location with a line wins: `missing` has none in the `.ftl` file but has one
+        // in the code.
+        let ftl_location = diagnostic.ftl_location.as_ref().map(|location| {
+            (
+                github_path(&locales_path.join(&location.path), cwd),
+                location,
+            )
+        });
+        let code_location = diagnostic
+            .code_location
+            .as_ref()
+            .map(|location| (github_path(&location.path, cwd), location));
+        let location = [&ftl_location, &code_location]
+            .into_iter()
+            .flatten()
+            .find(|(_, location)| location.line.is_some())
+            .or(ftl_location.as_ref())
+            .or(code_location.as_ref());
+        if let Some((path, location)) = location {
+            properties.push(format!("file={}", escape_github_property(path)));
+            if let Some(line) = location.line {
+                properties.push(format!("line={line}"));
+                if let Some(column) = location.column {
+                    properties.push(format!("col={column}"));
+                }
+            }
+        }
+        properties.push(format!(
+            "title={}",
+            escape_github_property(&format!("ftl check: {}", diagnostic.kind.as_str()))
+        ));
+
+        let mut message = diagnostic.message.clone();
+        for suggestion in &diagnostic.suggestions {
+            let key = diagnostic.key.as_deref().unwrap_or("");
+            let _ = write!(
+                message,
+                "\nsuggestion[{}]: {} = {}",
+                suggestion.locale, key, suggestion.value
+            );
+        }
+        let (missing_label, unused_label) = kwargs_labels(diagnostic.kind);
+        if !diagnostic.missing_kwargs.is_empty() {
+            let _ = write!(
+                message,
+                "\n{missing_label}: {}",
+                diagnostic.missing_kwargs.join(", ")
+            );
+        }
+        if !diagnostic.unused_kwargs.is_empty() {
+            let _ = write!(
+                message,
+                "\n{unused_label}: {}",
+                diagnostic.unused_kwargs.join(", ")
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "::{command} {}::{}",
+            properties.join(","),
+            escape_github_data(&message)
+        );
+    }
+    let _ = write!(
+        out,
+        "FTL check: {} errors, {} warnings",
+        result.error_count(),
+        result.warning_count()
+    );
+    out
+}
+
+/// `path` relative to `cwd` when it is under it, with `/` separators.
+fn github_path(path: &Path, cwd: &Path) -> String {
+    let path = path.strip_prefix(cwd).unwrap_or(path);
+    let path = path.strip_prefix(".").unwrap_or(path);
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn escape_github_data(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn escape_github_property(value: &str) -> String {
+    escape_github_data(value)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
+/// How the two variable lists of a diagnostic are labelled.
+fn kwargs_labels(kind: DiagnosticKind) -> (&'static str, &'static str) {
+    match kind {
+        DiagnosticKind::Variables => ("missing variables", "extra variables"),
+        _ => ("missing in code", "unused in ftl"),
+    }
 }
 
 pub fn has_failing_diagnostics(result: &CheckResult, fail_on: &[Severity]) -> bool {
@@ -356,6 +473,70 @@ mod tests {
         );
         assert!(rendered.contains(r#""path": "code/app.py""#), "{rendered}");
         assert_eq!(rendered.matches(r#""code_location": {"#).count(), 1);
+    }
+
+    #[test]
+    fn test_render_github_annotations() {
+        let mut result = mixed();
+        result.diagnostics[0].ftl_location = Some(SourceLocation {
+            path: PathBuf::from("uk").join("a,b.ftl"),
+            line: Some(3),
+            column: None,
+        });
+        // A diagnostic without a location has no `file=`. `missing` has no line in the `.ftl`
+        // file, so the code line is used.
+        result.diagnostics[2].ftl_location = Some(SourceLocation {
+            path: PathBuf::from("uk/_default.ftl"),
+            line: None,
+            column: None,
+        });
+        result.diagnostics[2].code_location = Some(SourceLocation {
+            path: PathBuf::from("/repo/app/main.py"),
+            line: Some(7),
+            column: Some(5),
+        });
+        result.diagnostics[2].message = "100% broken\nsecond line".to_string();
+        result.diagnostics[2].missing_kwargs = vec!["name".to_string()];
+
+        let rendered = render_check_github(
+            &result,
+            &PathBuf::from("/repo/locales"),
+            &PathBuf::from("/repo"),
+        );
+        let lines = rendered.lines().collect::<Vec<_>>();
+
+        assert_eq!(
+            lines[0],
+            "::warning file=locales/uk/a%2Cb.ftl,line=3,title=ftl check%3A stale::stale problem with `old`"
+        );
+        assert_eq!(
+            lines[1],
+            "::warning title=ftl check%3A stale::stale problem with `older`"
+        );
+        assert_eq!(
+            lines[2],
+            "::error file=app/main.py,line=7,col=5,title=ftl check%3A missing::100%25 broken%0Asecond line%0Amissing in code: name"
+        );
+        assert_eq!(lines[3], "FTL check: 1 errors, 2 warnings");
+    }
+
+    #[test]
+    fn test_render_variables_labels() {
+        let mut result = warnings_only();
+        result.diagnostics[0].kind = DiagnosticKind::Variables;
+        result.diagnostics[0].missing_kwargs = vec!["name".to_string()];
+        result.diagnostics[0].unused_kwargs = vec!["extra".to_string()];
+
+        let rendered = render_check_terminal(&result);
+
+        assert!(
+            rendered.contains("  missing variables: name\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  extra variables: extra\n"),
+            "{rendered}"
+        );
     }
 
     #[test]

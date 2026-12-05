@@ -2,10 +2,11 @@ use crate::args::{CheckKind, FailSeverity};
 use anyhow::{Context, Result};
 use check::{
     CheckCodeConfig, CheckLocaleCache, CheckResult, CodeExtractionError, Diagnostic,
-    DiagnosticKind, Severity, SeverityOverrides, check_kwargs_with_cache, check_missing_with_cache,
+    DiagnosticKind, Severity, SeverityOverrides, check_duplicates_with_cache,
+    check_kwargs_with_cache, check_missing_with_cache, check_parity_with_cache,
     check_references_with_cache, check_stale_with_cache, check_syntax_with_cache,
-    check_untranslated_with_cache, code_extraction_errors, extract_check_code,
-    validate_check_locales,
+    check_untranslated_with_cache, check_variables_with_cache, code_extraction_errors,
+    extract_check_code, validate_check_locales,
 };
 use extractor::ftl::diagnostics::ExtractedCode;
 use extractor::ftl::utils::FastHashSet;
@@ -17,6 +18,9 @@ pub(crate) struct CheckRunConfig {
     pub(crate) code_path: Option<PathBuf>,
     pub(crate) locales: Vec<String>,
     pub(crate) suggest_from: Vec<String>,
+    /// The locale `parity` and `variables` compare the others with; without one they fail
+    /// when asked for by name and are skipped under `all`.
+    pub(crate) reference_locale: Option<String>,
     pub(crate) i18n_keys: FastHashSet<String>,
     pub(crate) i18n_keys_prefix: FastHashSet<String>,
     pub(crate) exclude_dirs: FastHashSet<String>,
@@ -32,20 +36,26 @@ pub(crate) struct CheckRunConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedCheckKind {
+    Duplicates,
     Kwargs,
     Missing,
+    Parity,
     References,
     Stale,
     Syntax,
     Untranslated,
+    Variables,
 }
 
 impl ResolvedCheckKind {
     /// Every concrete check in default execution order (syntax first).
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Syntax,
+        Self::Duplicates,
         Self::References,
         Self::Untranslated,
+        Self::Parity,
+        Self::Variables,
         Self::Missing,
         Self::Stale,
         Self::Kwargs,
@@ -54,12 +64,15 @@ impl ResolvedCheckKind {
     fn from_cli(kind: &CheckKind) -> Option<Self> {
         match kind {
             CheckKind::All => None,
+            CheckKind::Duplicates => Some(Self::Duplicates),
             CheckKind::Kwargs => Some(Self::Kwargs),
             CheckKind::Missing => Some(Self::Missing),
+            CheckKind::Parity => Some(Self::Parity),
             CheckKind::References => Some(Self::References),
             CheckKind::Stale => Some(Self::Stale),
             CheckKind::Syntax => Some(Self::Syntax),
             CheckKind::Untranslated => Some(Self::Untranslated),
+            CheckKind::Variables => Some(Self::Variables),
         }
     }
 }
@@ -67,6 +80,8 @@ impl ResolvedCheckKind {
 #[derive(Debug, Clone)]
 pub(crate) struct ExpandedChecks {
     pub(crate) checks: Vec<ResolvedCheckKind>,
+    /// The checks come from `all` (or no list), not from names.
+    pub(crate) from_all: bool,
 }
 
 pub(crate) fn run_check(
@@ -115,7 +130,7 @@ where
         locale_error = locales.err();
     }
 
-    for check in expanded_checks.checks {
+    for check in expanded_checks.checks.iter().copied() {
         match check {
             ResolvedCheckKind::Kwargs => {
                 let extracted = ensure_extracted_code(
@@ -192,6 +207,39 @@ where
                 if has_fatal_syntax_diagnostics(&result) {
                     break;
                 }
+            }
+            ResolvedCheckKind::Duplicates => {
+                let cache =
+                    ensure_locale_cache(&mut locale_cache, &mut locale_error, &config, &[])?;
+                extend_check_result(&mut result, check_duplicates_with_cache(cache));
+            }
+            ResolvedCheckKind::Parity | ResolvedCheckKind::Variables => {
+                let Some(reference) = &config.reference_locale else {
+                    if expanded_checks.from_all {
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "The `{}` check needs a reference locale. Pass --reference-locale or \
+                         set tool.ftl-extract.check.reference-locale",
+                        if check == ResolvedCheckKind::Parity {
+                            "parity"
+                        } else {
+                            "variables"
+                        }
+                    );
+                };
+                let cache = ensure_locale_cache(
+                    &mut locale_cache,
+                    &mut locale_error,
+                    &config,
+                    std::slice::from_ref(reference),
+                )?;
+                let checked = if check == ResolvedCheckKind::Parity {
+                    check_parity_with_cache(cache, reference)
+                } else {
+                    check_variables_with_cache(cache, reference)
+                };
+                extend_check_result(&mut result, checked);
             }
             ResolvedCheckKind::Untranslated => {
                 let cache = ensure_locale_cache(
@@ -306,6 +354,7 @@ pub(crate) fn expand_check_kinds(checks: Vec<CheckKind>) -> ExpandedChecks {
     if checks.is_empty() || checks.contains(&CheckKind::All) {
         return ExpandedChecks {
             checks: ResolvedCheckKind::ALL.to_vec(),
+            from_all: true,
         };
     }
 
@@ -325,7 +374,10 @@ pub(crate) fn expand_check_kinds(checks: Vec<CheckKind>) -> ExpandedChecks {
         expanded.insert(0, syntax);
     }
 
-    ExpandedChecks { checks: expanded }
+    ExpandedChecks {
+        checks: expanded,
+        from_all: false,
+    }
 }
 
 /// Syntax problems stop the run regardless of their configured severity: the remaining checks
@@ -409,8 +461,11 @@ mod tests {
             expanded.checks,
             vec![
                 ResolvedCheckKind::Syntax,
+                ResolvedCheckKind::Duplicates,
                 ResolvedCheckKind::References,
                 ResolvedCheckKind::Untranslated,
+                ResolvedCheckKind::Parity,
+                ResolvedCheckKind::Variables,
                 ResolvedCheckKind::Missing,
                 ResolvedCheckKind::Stale,
                 ResolvedCheckKind::Kwargs,
@@ -495,6 +550,7 @@ mod tests {
             code_path: Some(code_path.clone()),
             locales: vec!["uk".to_string()],
             suggest_from: Vec::new(),
+            reference_locale: None,
             i18n_keys: FastHashSet::default(),
             i18n_keys_prefix: FastHashSet::default(),
             exclude_dirs: FastHashSet::default(),
@@ -544,6 +600,7 @@ mod tests {
             code_path: Some(code_path),
             locales: vec!["uk".to_string()],
             suggest_from: Vec::new(),
+            reference_locale: None,
             i18n_keys: FastHashSet::default(),
             i18n_keys_prefix: FastHashSet::default(),
             exclude_dirs: FastHashSet::default(),

@@ -3,7 +3,9 @@ mod check_runner;
 mod config;
 mod options;
 
-use crate::args::{CheckReportFormat, Cli, Commands, ConfigCommands, FailSeverity};
+use crate::args::{
+    CheckOutputFormat, CheckReportFormat, Cli, Commands, ConfigCommands, FailSeverity,
+};
 use crate::check_runner::{CheckRunConfig, expand_check_kinds, run_check};
 use crate::config::{load_pyproject_config, render_config_sample};
 use crate::options::{
@@ -11,7 +13,9 @@ use crate::options::{
     config_error, normalize_output_path, resolve_required_path, severity_overrides,
     write_output_file,
 };
-use check::{has_failing_diagnostics, render_check_json, render_check_terminal};
+use check::{
+    has_failing_diagnostics, render_check_github, render_check_json, render_check_terminal,
+};
 use clap::Parser;
 use extractor::ftl::consts::{
     CommentsKeyModes, DEFAULT_CACHE_DIR, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME,
@@ -84,6 +88,7 @@ fn main() -> ExitCode {
             comment_keys_mode,
             line_endings,
             dry_run,
+            diff,
             no_cache,
             cache_path,
             clear_cache,
@@ -195,6 +200,7 @@ fn main() -> ExitCode {
                 comment_keys_mode,
                 line_endings,
                 dry_run: dry_run || pyproject.dry_run.unwrap_or(false),
+                diff,
                 // Always on; only `--no-cache` turns it off.
                 cache: !no_cache,
                 cache_path: Some(cache_path.unwrap_or_else(|| base_dir.join(DEFAULT_CACHE_DIR))),
@@ -217,6 +223,19 @@ fn main() -> ExitCode {
                     info!(target: "cli", "  - FTL keys added: {:?}", statistics.ftl_keys_added);
                     info!(target: "cli", "  - FTL keys commented: {:?}", statistics.ftl_keys_commented);
                     info!(target: "cli", "  - FTL files changed: {}", statistics.ftl_files_changed.len());
+
+                    if !statistics.ftl_diffs.is_empty() {
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let mut out = String::new();
+                        for file in &statistics.ftl_diffs {
+                            let path = file.path.strip_prefix(&cwd).unwrap_or(&file.path);
+                            let path = path.strip_prefix(".").unwrap_or(path);
+                            out.push_str(
+                                &file.unified_diff(&path.to_string_lossy().replace('\\', "/")),
+                            );
+                        }
+                        print!("{out}");
+                    }
 
                     // Lets CI fail when the .ftl files are out of date with the code.
                     if dry_run && !statistics.ftl_files_changed.is_empty() {
@@ -292,9 +311,11 @@ fn main() -> ExitCode {
             code_path,
             checks,
             language,
+            reference_locale,
             suggest_from,
             fail_on,
             severity,
+            output_format,
             report_path,
             report_format,
         }) => {
@@ -339,6 +360,11 @@ fn main() -> ExitCode {
                     Err(e) => return config_error(e),
                 };
             let report_format = report_format.unwrap_or(CheckReportFormat::Json);
+            let output_format =
+                match cli_or_config_enum(output_format, pyproject.output_format, "output-format") {
+                    Ok(output_format) => output_format.unwrap_or(CheckOutputFormat::Terminal),
+                    Err(e) => return config_error(e),
+                };
             let report = cli_or_config_path(report_path, pyproject.report_path, base_dir);
             let fail_on = match cli_or_config_enum_vec(
                 fail_on,
@@ -384,11 +410,22 @@ fn main() -> ExitCode {
                     .unwrap_or_default(),
             );
 
+            let output_locales_path = locales_path.clone();
             let config = CheckRunConfig {
                 locales_path,
                 code_path,
                 locales: cli_or_config_vec(language, pyproject.languages, Vec::new()),
                 suggest_from: cli_or_config_vec(suggest_from, pyproject.suggest_from, Vec::new()),
+                // A reference taken from the extract languages counts only when its directory
+                // exists, so a project without it keeps passing `--check all`; one asked for by
+                // name must exist.
+                reference_locale: reference_locale.or(pyproject.reference_locale).or_else(|| {
+                    extract_pyproject
+                        .languages
+                        .as_ref()
+                        .and_then(|languages| languages.first().cloned())
+                        .filter(|language| output_locales_path.join(language).is_dir())
+                }),
                 i18n_keys: i18n_keys_set,
                 i18n_keys_prefix: FastHashSet::from_iter(
                     extract_pyproject.i18n_keys_prefix.unwrap_or_default(),
@@ -412,7 +449,15 @@ fn main() -> ExitCode {
             let start_time = std::time::Instant::now();
             match run_check(checks, config) {
                 Ok(result) => {
-                    println!("{}", render_check_terminal(&result));
+                    let output = match output_format {
+                        CheckOutputFormat::Terminal => render_check_terminal(&result),
+                        CheckOutputFormat::Json => render_check_json(&result),
+                        CheckOutputFormat::Github => {
+                            let cwd = std::env::current_dir().unwrap_or_default();
+                            render_check_github(&result, &output_locales_path, &cwd)
+                        }
+                    };
+                    println!("{output}");
 
                     if let Some(report_path) = report {
                         let report_path = normalize_output_path(report_path, &report_format);

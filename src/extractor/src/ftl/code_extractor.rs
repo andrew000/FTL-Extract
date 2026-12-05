@@ -9,9 +9,9 @@ use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, merge_key_occurre
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::Result;
 use common::LineIndex;
-use ignore::WalkBuilder;
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
-use ignore::types::TypesBuilder;
 use log::error;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -45,48 +45,186 @@ pub fn build_exclude_matcher(
     Ok(builder.build()?)
 }
 
+/// The `.gitignore` files of a directory and of every directory above it within the search
+/// path, the nearest first.
+struct GitignoreChain<'a> {
+    gitignore: Option<Gitignore>,
+    parent: Option<&'a GitignoreChain<'a>>,
+}
+
+impl GitignoreChain<'_> {
+    /// The rule of the nearest `.gitignore` that has one for `path`, as git applies them.
+    fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
+        let mut chain = Some(self);
+        while let Some(link) = chain {
+            if let Some(gitignore) = &link.gitignore {
+                let matched = gitignore.matched(path, is_dir);
+                if !matched.is_none() {
+                    return matched.map(|_| ());
+                }
+            }
+            chain = link.parent;
+        }
+        Match::None
+    }
+}
+
+fn is_gitignore_name(name: &std::ffi::OsStr) -> bool {
+    // Windows file names are case-insensitive, so `.GITIGNORE` is opened as `.gitignore` too.
+    if cfg!(windows) {
+        name.as_encoded_bytes().eq_ignore_ascii_case(b".gitignore")
+    } else {
+        name == ".gitignore"
+    }
+}
+
+fn load_gitignore(dir: &Path, path: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(dir);
+    // Lines that do not parse are reported and skipped; the rest of the file still applies.
+    if let Some(err) = builder.add(path) {
+        error!(target: "extractor:code", "{err}");
+    }
+    builder.build().unwrap_or_else(|err| {
+        error!(target: "extractor:code", "{err}");
+        Gitignore::empty()
+    })
+}
+
+/// Whether the walk leaves out `entry`, with the rules and the precedence of the `ignore`
+/// crate's walker as `find_py_files` used to configure it: an exclude decides first; then the
+/// nearest `.gitignore` rule; then the file type (`*.py` files are wanted, other files are not);
+/// and an entry nothing has asked for is left out when it is hidden.
+fn skip_entry(
+    entry: &fs::DirEntry,
+    path: &Path,
+    is_dir: bool,
+    exclude_matcher: &ExcludeMatcher,
+    gitignores: &GitignoreChain<'_>,
+) -> bool {
+    // The `ignore` crate matches `x` for `./x`.
+    let matched_path = path.strip_prefix("./").unwrap_or(path);
+
+    let exclude = exclude_matcher.matched(matched_path, is_dir);
+    if !exclude.is_none() {
+        return exclude.is_ignore();
+    }
+
+    let gitignore = gitignores.matched(matched_path, is_dir);
+    if gitignore.is_ignore() {
+        return true;
+    }
+    let mut wanted = gitignore.is_whitelist();
+
+    if !is_dir {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().ends_with(b".py") {
+            return true;
+        }
+        wanted = true;
+    }
+
+    !wanted && is_hidden(entry)
+}
+
+/// A name starting with `.`, or on Windows also the hidden attribute, which the directory
+/// listing already carries.
+fn is_hidden(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    entry.file_name().as_encoded_bytes().starts_with(b".")
+}
+
+/// The Python files under `dir`. Subdirectories are walked in parallel on the rayon pool,
+/// which is already running, so a small tree costs no thread start-up.
+fn walk_py_files(
+    dir: &Path,
+    exclude_matcher: &ExcludeMatcher,
+    parent: Option<&GitignoreChain<'_>>,
+) -> Vec<PyFile> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            error!(target: "extractor:code", "{}: {err}", dir.display());
+            return Vec::new();
+        }
+    };
+
+    let mut listed = Vec::new();
+    let mut gitignore_path = None;
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if is_gitignore_name(&entry.file_name()) {
+                    gitignore_path = Some(entry.path());
+                }
+                listed.push(entry);
+            }
+            Err(err) => error!(target: "extractor:code", "{}: {err}", dir.display()),
+        }
+    }
+
+    // A `.gitignore` is looked for in the listing instead of being opened in every directory,
+    // which on Windows costs a failed open per directory.
+    let gitignores = GitignoreChain {
+        gitignore: gitignore_path.map(|path| load_gitignore(dir, &path)),
+        parent,
+    };
+
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in listed {
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) => {
+                error!(target: "extractor:code", "{}: {err}", entry.path().display());
+                continue;
+            }
+        };
+        // Symbolic links are neither followed nor listed, as before.
+        let is_dir = file_type.is_dir();
+        let path = entry.path();
+        if skip_entry(&entry, &path, is_dir, exclude_matcher, &gitignores) {
+            continue;
+        }
+        if is_dir {
+            subdirs.push(path);
+        } else if file_type.is_file()
+            && let Ok(metadata) = entry.metadata()
+        {
+            files.push(PyFile {
+                path,
+                size: metadata.len(),
+                modified_ns: file_modified_ns(&metadata),
+            });
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let nested: Vec<Vec<PyFile>> = subdirs
+            .par_iter()
+            .map(|subdir| walk_py_files(subdir, exclude_matcher, Some(&gitignores)))
+            .collect();
+        files.extend(nested.into_iter().flatten());
+    }
+    files
+}
+
 fn find_py_files(search_path: &Path, exclude_matcher: &ExcludeMatcher) -> Vec<PyFile> {
     let mut result_paths: Vec<PyFile> = Vec::new();
 
     if search_path.is_dir() {
-        let mut type_builder = TypesBuilder::new();
-        type_builder.add("py", "*.py").unwrap();
-        type_builder.select("py");
-
         // `.gitignore` files inside `search_path` are honored with or without a git
-        // repository, as before. Registering the name as a custom ignore file (instead of
-        // `git_ignore(true)` + `require_git(false)`) lets the `ignore` crate skip its
-        // ancestor scan, see `common::ftl_files`.
-        //
-        // The walk is sequential: the parallel walker starts a thread per core on every run,
-        // which costs several milliseconds and dominates small projects, while on large ones
-        // the walk runs alongside the `.ftl` import anyway (see `extract`).
-        for result in WalkBuilder::new(search_path)
-            .parents(false)
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .add_custom_ignore_filename(".gitignore")
-            .overrides(exclude_matcher.clone())
-            .types(type_builder.build().unwrap())
-            .build()
-        {
-            match result {
-                Ok(entry) => {
-                    if entry.file_type().is_some_and(|ft| ft.is_file())
-                        && let Ok(metadata) = entry.metadata()
-                    {
-                        result_paths.push(PyFile {
-                            path: entry.into_path(),
-                            size: metadata.len(),
-                            modified_ns: file_modified_ns(&metadata),
-                        });
-                    }
-                }
-                Err(err) => error!(target: "extractor:code", "{}", err),
-            }
-        }
+        // repository; those above it are not.
+        result_paths = walk_py_files(search_path, exclude_matcher, None);
     } else if search_path.is_file()
         && search_path.extension().unwrap_or_default() == "py"
         && !exclude_matcher.matched(search_path, false).is_ignore()
@@ -706,6 +844,123 @@ class Mock:
 
     fn empty_exclude_matcher(root: &Path) -> super::ExcludeMatcher {
         super::build_exclude_matcher(root, &FastHashSet::default()).unwrap()
+    }
+
+    /// The files the `ignore` crate's walker finds, configured as `find_py_files` used to
+    /// configure it. The walk was replaced for speed; this is the reference it must match.
+    fn reference_py_files(root: &Path, exclude_matcher: &super::ExcludeMatcher) -> Vec<PathBuf> {
+        let mut types = ignore::types::TypesBuilder::new();
+        types.add("py", "*.py").unwrap();
+        types.select("py");
+        let mut paths = ignore::WalkBuilder::new(root)
+            .parents(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .add_custom_ignore_filename(".gitignore")
+            .overrides(exclude_matcher.clone())
+            .types(types.build().unwrap())
+            .build()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
+            .map(ignore::DirEntry::into_path)
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn test_find_py_files_matches_the_ignore_walker() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("code");
+        let files = [
+            "a.py",
+            ".hidden.py",
+            ".py",
+            "notes.txt",
+            "script.PY",
+            ".venv/lib.py",
+            "venv/lib.py",
+            ".git/hook.py",
+            "__pycache__/cached.py",
+            ".cache/hidden_dir.py",
+            ".special/whitelisted_hidden_dir.py",
+            "ignored_dir/i.py",
+            "migrations/m.py",
+            "app/migrations/m.py",
+            "pkg/b.py",
+            "pkg/gen/generated.py",
+            "pkg/x.tmp.py",
+            "pkg/keep.tmp.py",
+            "pkg/sub/s.py",
+            "pkg/sub/s2.py",
+            "pkg/sub/gen/whitelisted_again.py",
+            "pkg/sub/deep/er/d.py",
+            "attr_hidden_dir/h.py",
+            "attr_hidden.py",
+        ];
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x = 1\n").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "ignored_dir/\n!.special/\n").unwrap();
+        std::fs::write(
+            root.join("pkg/.gitignore"),
+            "gen/\n*.tmp.py\n!keep.tmp.py\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("pkg/sub/.gitignore"), "s2.py\n!gen/\n").unwrap();
+        #[cfg(windows)]
+        for hidden in ["attr_hidden_dir", "attr_hidden.py"] {
+            let status = std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(root.join(hidden))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let excludes: FastHashSet<String> = consts::DEFAULT_EXCLUDE_DIRS
+            .iter()
+            .cloned()
+            .chain(["**/migrations/**".to_string()])
+            .collect();
+        for exclude_dirs in [FastHashSet::default(), excludes] {
+            let matcher = super::build_exclude_matcher(&root, &exclude_dirs).unwrap();
+            let found = super::find_py_files(&root, &matcher)
+                .into_iter()
+                .map(|file| file.path)
+                .collect::<Vec<_>>();
+            let expected = reference_py_files(&root, &matcher);
+            // The tree exercises every rule: these are kept and left out by the reference too.
+            for kept in [
+                ".hidden.py",
+                ".special/whitelisted_hidden_dir.py",
+                "attr_hidden.py",
+                "pkg/keep.tmp.py",
+                "pkg/sub/gen/whitelisted_again.py",
+            ] {
+                assert!(expected.contains(&root.join(kept)), "{kept} is kept");
+            }
+            for left_out in [
+                ".cache/hidden_dir.py",
+                "ignored_dir/i.py",
+                "pkg/gen/generated.py",
+                "pkg/x.tmp.py",
+                "pkg/sub/s2.py",
+                "script.PY",
+            ] {
+                assert!(
+                    !expected.contains(&root.join(left_out)),
+                    "{left_out} is left out"
+                );
+            }
+            #[cfg(windows)]
+            assert!(!expected.contains(&root.join("attr_hidden_dir/h.py")));
+            assert_eq!(found, expected, "exclude_dirs: {exclude_dirs:?}");
+        }
     }
 
     #[test]

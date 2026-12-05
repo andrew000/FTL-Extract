@@ -557,13 +557,54 @@ fn write_results(
     Ok(())
 }
 
+/// Converts the line endings of `s` to `line_endings`. `\r\n` counts as one ending; a lone
+/// `\n` is one too, and so is a lone `\r` except with CRLF, where it is dropped.
+///
+/// `s` is returned as is when it already uses only the requested ending, the usual case since
+/// the serializer writes `\n`; otherwise it is rewritten in one pass.
 fn normalize_line_endings(s: String, line_endings: &LineEndings) -> String {
+    let bytes = s.as_bytes();
     match line_endings {
         LineEndings::Default => s,
-        LineEndings::LF => s.replace("\r\n", "\n").replace('\r', "\n"),
-        LineEndings::CR => s.replace("\r\n", "\r").replace('\n', "\r"),
-        LineEndings::CRLF => s.replace('\r', "").replace('\n', "\r\n"),
+        LineEndings::LF if memchr::memchr(b'\r', bytes).is_none() => s,
+        LineEndings::CR if memchr::memchr(b'\n', bytes).is_none() => s,
+        LineEndings::CRLF if is_crlf_only(bytes) => s,
+        LineEndings::LF => convert_line_endings(&s, "\n", true),
+        LineEndings::CR => convert_line_endings(&s, "\r", true),
+        LineEndings::CRLF => convert_line_endings(&s, "\r\n", false),
     }
+}
+
+/// Whether every `\r` in `bytes` is followed by `\n` and every `\n` preceded by `\r`.
+fn is_crlf_only(bytes: &[u8]) -> bool {
+    memchr::memchr2_iter(b'\r', b'\n', bytes).all(|index| match bytes[index] {
+        b'\r' => bytes.get(index + 1) == Some(&b'\n'),
+        _ => index > 0 && bytes[index - 1] == b'\r',
+    })
+}
+
+/// Rewrites every `\r\n` and lone `\n` in `s` as `ending`; a lone `\r` becomes `ending` when
+/// `lone_cr_is_ending`, and is dropped otherwise.
+fn convert_line_endings(s: &str, ending: &str, lone_cr_is_ending: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 32);
+    let mut start = 0;
+    while let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[start..]) {
+        // `\r` and `\n` are ASCII, so `found` is on a character boundary.
+        let found = start + offset;
+        out.push_str(&s[start..found]);
+        start = found + 1;
+        if bytes[found] == b'\n' {
+            out.push_str(ending);
+        } else if bytes.get(start) == Some(&b'\n') {
+            out.push_str(ending);
+            start += 1;
+        } else if lone_cr_is_ending {
+            out.push_str(ending);
+        }
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
 /// Writes `ftl` to `path` unless `original`, the file's content as the import read it, already
@@ -1169,6 +1210,43 @@ i18n.get("nested", _path="pages/main.ftl")
             normalize_line_endings("a\rb\n".to_string(), &LineEndings::CRLF),
             "ab\r\n"
         );
+    }
+
+    /// The same results as chained `str::replace`, which `normalize_line_endings` used to be.
+    #[test]
+    fn test_normalize_line_endings_matches_replace() {
+        let inputs = [
+            "",
+            "a",
+            "a\n",
+            "a\r\n",
+            "a\r",
+            "\r\n\r\n",
+            "\n\r",
+            "\r\r\n",
+            "a\r\nb\rc\nd",
+            "ї\r\nж\rє\n",
+            "a\r\nb\r\n",
+        ];
+        for input in inputs {
+            let s = input.to_string();
+            assert_eq!(
+                normalize_line_endings(s.clone(), &LineEndings::LF),
+                s.replace("\r\n", "\n").replace('\r', "\n"),
+                "LF {input:?}"
+            );
+            assert_eq!(
+                normalize_line_endings(s.clone(), &LineEndings::CR),
+                s.replace("\r\n", "\r").replace('\n', "\r"),
+                "CR {input:?}"
+            );
+            assert_eq!(
+                normalize_line_endings(s.clone(), &LineEndings::CRLF),
+                s.replace('\r', "").replace('\n', "\r\n"),
+                "CRLF {input:?}"
+            );
+            assert_eq!(normalize_line_endings(s.clone(), &LineEndings::Default), s);
+        }
     }
 
     /// Runs `extract` on one Python file and one `_default.ftl`; returns the statistics and the

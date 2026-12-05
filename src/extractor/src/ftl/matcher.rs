@@ -255,7 +255,7 @@ impl<'a> SourceOrderVisitor<'a> for I18nMatcher<'a> {
             } else if expr.func.is_name_expr()
                 && self
                     .i18n_keys
-                    .contains(&expr.func.as_name_expr().unwrap().id.to_string())
+                    .contains(expr.func.as_name_expr().unwrap().id.as_str())
             {
                 self.process_name_call(expr);
             } else {

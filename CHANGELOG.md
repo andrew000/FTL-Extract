@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Performance
+
+`ftl extract` is faster again, most of all on projects where few modules call i18n. A project with 20 modules that
+call i18n and 400 that do not goes from 21 to 10 ms; a single file with 500 keys goes from 1.2 to 0.7 ms; 2000 keys
+in 10 locales go from 9.7 to 8.1 ms. Where the time went:
+
+- A Python file is parsed only when one of `i18n-keys` appears in it as a whole word. The check used to look for the
+  key anywhere, so the default key `L` sent nearly every file (`List`, `Literal`, `LOG`) to the parser. Prefixes are
+  no longer searched: a call after a prefix names the key itself (`self.i18n.hello()`).
+- The code directory is walked with the standard library, its subdirectories in parallel, instead of with the
+  `ignore` crate's walker. The rules are unchanged: `exclude-dirs`, `.gitignore` files inside the code path, `*.py`
+  files only, hidden files and directories skipped unless a rule asks for them. A `.gitignore` is now found in the
+  directory listing instead of being opened in every directory, which on Windows cost a failed open each.
+- Without `cache = true`, the keys of each Python file are no longer converted for a cache that is not written.
+- The keys of the first Python file on each thread are taken over as they are, instead of being inserted one by one.
+- A stored message of text and `{ $variable }` placeables only, the usual case, is compared with the code without
+  walking its references.
+- Generated `.ftl` text that already has the configured line endings is no longer copied twice to normalize them.
+
 ### Internal
 
 - A security policy, `SECURITY.md`: vulnerabilities are reported through GitHub's private vulnerability reporting.

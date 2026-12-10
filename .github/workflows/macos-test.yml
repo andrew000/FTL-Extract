@@ -1,0 +1,47 @@
+name: macOS tests
+
+# Why: CI runs the tests on Linux only, because macOS runners are expensive, and the release
+# only runs `ftl --version` on the macOS wheels. This runs `cargo test --workspace` on macOS
+# when someone asks for it: before a release, or after a change to code that differs by
+# platform (`#[cfg(unix)]`, file permissions, symlinks, names that differ only in case).
+#
+# How: from the Actions tab ("Run workflow", pick the branch), or
+#
+#     gh workflow run macos-test.yml --ref <branch>
+#
+# GitHub offers a manual run only for a workflow file that is already in the default branch.
+# The run itself uses the file and the code of the branch named in `--ref`.
+#
+# It starts on nothing else: no push, pull request, tag or release reaches a macOS runner.
+
+on:
+  workflow_dispatch:
+
+# Nothing here writes to the repository: the token only has to read it.
+permissions:
+  contents: read
+
+# Actions are pinned to a commit, with the release it belongs to in the comment: a tag or a
+# branch can be moved to other code, a commit cannot.
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The runner images ship a Rust that can lag behind the workspace `rust-version`, as in
+      # ci.yml.
+      - name: Install the current stable Rust
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      # No cargo cache: the run is rare, and a build from nothing is the honest one.
+      - name: Test
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: "always"
+        run: cargo test --workspace

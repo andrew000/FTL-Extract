@@ -124,6 +124,8 @@ the entries under "Breaking changes" below.
 - CI: a new workflow, `macos-test.yml`, runs `cargo test --workspace` on macOS. It starts only by hand
   (`gh workflow run macos-test.yml --ref <branch>`): the tests otherwise run on Linux alone, and the release only
   runs `ftl --version` on the macOS wheels.
+- `.oss-scanner` is removed, with its build image and threat model. What `ftl` treats as untrusted input, what it
+  trusts and which commands write to the disk is now described in `SECURITY.md`, with the known limitations.
 
 ## 0.13.0 — 2026-12-06
 

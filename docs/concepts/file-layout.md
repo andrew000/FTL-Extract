@@ -82,7 +82,7 @@ A `.ftl` file whose own name starts with `.` is read like any other, so `_path="
 writes anything, a file that exists but was not read:
 
 - a file a `.gitignore` or `.ignore` inside the locale directory excludes, by its name or by its directory;
-- on Windows, a file in a directory with the hidden attribute;
+- a file in a hidden directory: one whose name starts with `.`, and on Windows one with the hidden attribute;
 - on a disk that ignores case (Windows, macOS), a file spelled in another case: `_path="Menu.ftl"` next to an
   existing `menu.ftl`.
 

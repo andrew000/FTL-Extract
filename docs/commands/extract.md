@@ -56,6 +56,8 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
   identifier (`invalid-key`); see [File layout](../concepts/file-layout.md#choosing-a-file-with-_path).
 - A keyword argument is not a Fluent variable name (`invalid-kwarg`); see
   [Variables and kwargs](../concepts/kwargs.md#names-that-are-not-fluent-variables).
+- A new file to write is one `ftl` would not read: it is in a hidden directory, or a `.gitignore` or `.ignore` of the
+  locale excludes it; see [File layout](../concepts/file-layout.md#files-ftl-would-not-read).
 - A file to write exists but was not read, or two files to write, or their directories, differ only in the case of
   their names; see
   [File layout](../concepts/file-layout.md#files-ftl-extract-does-not-overwrite).

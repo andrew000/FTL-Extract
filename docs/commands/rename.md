@@ -103,9 +103,9 @@ there.
   `Pages and pages: differ only in case, which is one directory on Windows and macOS; refusing to write into them`.
   A directory spelled as one that exists is that directory, also when another next to it differs only in case.
   Ignored directories are not compared;
-- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, in a directory with the
-  hidden attribute on Windows, also when it is spelled in another case on a disk that ignores case. Writing it
-  would drop what it holds.
+- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, in a hidden directory (a
+  name starting with `.`, or the hidden attribute on Windows), also when it is spelled in another case on a disk
+  that ignores case. Writing it would drop what it holds.
 
 Each Python file is parsed once: the same pass extracts the keys and finds the calls to rewrite. After rewriting,
 each rewritten file is parsed again to make sure the new key is found at the same calls, with the same keyword

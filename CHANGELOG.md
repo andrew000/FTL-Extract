@@ -56,6 +56,10 @@
   path must be what the matcher accepts in code. An entry that is not is dropped for that file alone, which is
   read again from the source as a changed one is, with a warning; the rest of the cache is still used. The check
   of key names and paths right before writing stays.
+- `ftl rename` parses each Python file once instead of twice: the pass that extracts the keys also finds the calls
+  to rewrite, so a file that the rename does not touch is parsed once. A file that is rewritten is parsed once more,
+  to check that the rewritten code still gives the expected keys; before, it was parsed three times. As before, a
+  rename that fails any check writes nothing.
 
 ## 0.13.1 — 2026-12-11
 

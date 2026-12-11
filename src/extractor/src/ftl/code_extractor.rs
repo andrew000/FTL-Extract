@@ -6,8 +6,8 @@ use crate::ftl::diagnostics::{
     CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic,
     ExtractionDiagnosticKind, KeyPattern, dedup_patterns,
 };
-use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, merge_key_occurrence};
-use crate::ftl::python_source::PythonModule;
+use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, KeySite, merge_key_occurrence};
+use crate::ftl::python_source::{PythonModule, PythonParseError};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::Result;
 use common::LineIndex;
@@ -305,9 +305,73 @@ pub(crate) fn may_call_i18n_key(content: &[u8], i18n_keys: &FastHashSet<String>)
     })
 }
 
+/// Parses a Python source. Every parse of `extract`, `check` and `rename` goes through here, so
+/// the tests can count how often each file is parsed.
+pub(crate) fn parse_python(path: &Path, source: &str) -> Result<PythonModule, PythonParseError> {
+    #[cfg(test)]
+    python_parses::record(path);
+    #[cfg(not(test))]
+    let _ = path;
+    PythonModule::parse(source)
+}
+
+/// How many times each Python file was parsed, for the tests.
+#[cfg(test)]
+pub(crate) mod python_parses {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static PARSES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    pub(crate) fn record(path: &Path) {
+        let mut parses = PARSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *parses
+            .get_or_insert_with(HashMap::new)
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+    }
+
+    /// How many times `path` was parsed since the tests started.
+    pub(crate) fn of(path: &Path) -> usize {
+        let parses = PARSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parses
+            .as_ref()
+            .and_then(|parses| parses.get(path))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The calls of the key `ftl rename` renames in one Python file, with the source they are in.
+pub(crate) struct KeySites {
+    pub(crate) path: PathBuf,
+    pub(crate) source: String,
+    /// In source order.
+    pub(crate) sites: Vec<KeySite>,
+    /// The key as the file adds it, when it does.
+    pub(crate) entry: Option<FluentKey>,
+}
+
 fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedFile {
+    parse_file_recording_sites(file, file_size, options, None).0
+}
+
+/// [`parse_file`], which with `site_key` also returns the calls of that key, when the file adds
+/// the key or has such a call, so `ftl rename` does not have to parse the file again to find them.
+fn parse_file_recording_sites(
+    file: &Path,
+    file_size: u64,
+    options: ParseOptions<'_>,
+    site_key: Option<&str>,
+) -> (ParsedFile, Option<KeySites>) {
+    let nothing = || (FastHashMap::default(), Vec::new(), Vec::new());
     if file_size == 0 {
-        return (FastHashMap::default(), Vec::new(), Vec::new());
+        return (nothing(), None);
     }
 
     // A plain read: Python sources are small, and mapping a file costs more than reading it
@@ -316,66 +380,92 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
         Ok(content) => content,
         Err(err) => {
             return (
-                FastHashMap::default(),
-                Vec::new(),
-                vec![read_error(file, &err)],
+                (
+                    FastHashMap::default(),
+                    Vec::new(),
+                    vec![read_error(file, &err)],
+                ),
+                None,
             );
         }
     };
 
     if !may_call_i18n_key(&content, options.i18n_keys) {
-        return (FastHashMap::default(), Vec::new(), Vec::new());
+        return (nothing(), None);
     }
 
-    let code = match std::str::from_utf8(&content) {
-        Ok(c) => c,
+    // Taken over without a copy, so `rename` can keep the source of the files it rewrites.
+    let code = match String::from_utf8(content) {
+        Ok(code) => code,
         Err(err) => {
+            let content = err.as_bytes();
+            let err = err.utf8_error();
             // Everything before `valid_up_to` is guaranteed to be valid UTF-8.
             let valid = std::str::from_utf8(&content[..err.valid_up_to()]).unwrap_or_default();
             let location = LineIndex::new(valid).line_column(valid, valid.len());
             return (
-                FastHashMap::default(),
-                Vec::new(),
-                vec![file_diagnostic(
-                    ExtractionDiagnosticKind::InvalidUtf8,
-                    file,
-                    format!("Python file is not valid UTF-8: {err}"),
-                    location,
-                )],
+                (
+                    FastHashMap::default(),
+                    Vec::new(),
+                    vec![file_diagnostic(
+                        ExtractionDiagnosticKind::InvalidUtf8,
+                        file,
+                        format!("Python file is not valid UTF-8: {err}"),
+                        location,
+                    )],
+                ),
+                None,
             );
         }
     };
-    let module = match PythonModule::parse(code) {
+    let module = match parse_python(file, &code) {
         Ok(m) => m,
         Err(err) => {
-            let location = LineIndex::new(code).line_column(code, err.offset);
+            let location = LineIndex::new(&code).line_column(&code, err.offset);
             return (
-                FastHashMap::default(),
-                Vec::new(),
-                vec![file_diagnostic(
-                    ExtractionDiagnosticKind::ParseError,
-                    file,
-                    format!("Failed to parse Python file: {}", err.message),
-                    location,
-                )],
+                (
+                    FastHashMap::default(),
+                    Vec::new(),
+                    vec![file_diagnostic(
+                        ExtractionDiagnosticKind::ParseError,
+                        file,
+                        format!("Failed to parse Python file: {}", err.message),
+                        location,
+                    )],
+                ),
+                None,
             );
         }
     };
 
     let mut matcher = I18nMatcher::new(
         file.to_path_buf(),
-        code,
+        &code,
         options.default_ftl_file.to_path_buf(),
         options.i18n_keys,
         options.i18n_keys_prefix,
         options.ignore_attributes,
         options.ignore_kwargs,
     );
+    if let Some(key) = site_key {
+        matcher = matcher.record_sites_of(key);
+    }
 
     matcher.visit_body(module.suite());
     module.walked(matcher.nesting);
 
-    (matcher.fluent_keys, matcher.patterns, matcher.diagnostics)
+    let sites = std::mem::take(&mut matcher.sites);
+    let parsed = (matcher.fluent_keys, matcher.patterns, matcher.diagnostics);
+    let key_sites = site_key.and_then(|key| {
+        let entry = parsed.0.get(key).cloned();
+        (!sites.is_empty() || entry.is_some()).then(|| KeySites {
+            path: file.to_path_buf(),
+            source: code,
+            sites,
+            entry,
+        })
+    });
+    (parsed, key_sites)
 }
 
 fn extract_from_file(
@@ -577,7 +667,6 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
     let exclude_matcher = build_exclude_matcher(path, exclude_dirs)?;
     let py_files = find_py_files(path, &exclude_matcher);
     let cache = cache();
-    let py_files_with_keys = AtomicUsize::new(0);
     let parse_options = ParseOptions {
         i18n_keys,
         i18n_keys_prefix,
@@ -586,19 +675,63 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
         default_ftl_file,
     };
 
+    Ok(scan_py_files(&py_files, |file| {
+        let (keys, patterns, diagnostics, cache_update) =
+            extract_from_file(file, parse_options, cache);
+        ((keys, patterns, diagnostics), cache_update)
+    }))
+}
+
+/// Scans the code tree for `ftl rename`, without a cache: the extraction, and the calls of
+/// `site_key` in each file that has any, sorted by path. Each file is parsed once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_fluent_keys_recording_sites(
+    path: &Path,
+    i18n_keys: &FastHashSet<String>,
+    i18n_keys_prefix: &FastHashSet<String>,
+    exclude_dirs: &FastHashSet<String>,
+    ignore_attributes: &FastHashSet<String>,
+    ignore_kwargs: &FastHashSet<String>,
+    default_ftl_file: &Path,
+    site_key: &str,
+) -> Result<(CodeExtraction, Vec<KeySites>)> {
+    let exclude_matcher = build_exclude_matcher(path, exclude_dirs)?;
+    let py_files = find_py_files(path, &exclude_matcher);
+    let parse_options = ParseOptions {
+        i18n_keys,
+        i18n_keys_prefix,
+        ignore_attributes,
+        ignore_kwargs,
+        default_ftl_file,
+    };
+
+    let (extraction, mut key_sites) = scan_py_files(&py_files, |file| {
+        parse_file_recording_sites(&file.path, file.size, parse_options, Some(site_key))
+    });
+    key_sites.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((extraction, key_sites))
+}
+
+/// Parses every file with `parse` and merges what it found, as `extract` does; returns the
+/// merged extraction and the extra results `parse` returned, in no particular order.
+fn scan_py_files<T: Send>(
+    py_files: &[PyFile],
+    parse: impl Fn(&PyFile) -> (ParsedFile, Option<T>) + Sync,
+) -> (CodeExtraction, Vec<T>) {
+    let py_files_with_keys = AtomicUsize::new(0);
+
     // Parallel Map-Reduce
-    let (fluent_keys, mut patterns, mut diagnostics, cache_updates): (
+    let (fluent_keys, mut patterns, mut diagnostics, extras): (
         FastHashMap<String, FluentKey>,
         Vec<KeyPattern>,
         Vec<ExtractionDiagnostic>,
-        Vec<CacheUpdate>,
+        Vec<T>,
     ) = py_files
         .par_iter()
         .fold(
             || (FastHashMap::default(), Vec::new(), Vec::new(), Vec::new()),
-            |(mut acc, mut patterns, mut diagnostics, mut updates), file| {
-                let (keys, mut file_patterns, mut file_diagnostics, cache_update) =
-                    extract_from_file(file, parse_options, cache);
+            |(mut acc, mut patterns, mut diagnostics, mut extras), file| {
+                let ((keys, mut file_patterns, mut file_diagnostics), extra) = parse(file);
 
                 if !keys.is_empty() || !file_patterns.is_empty() {
                     py_files_with_keys.fetch_add(1, Ordering::Relaxed);
@@ -606,8 +739,8 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
 
                 patterns.append(&mut file_patterns);
                 diagnostics.append(&mut file_diagnostics);
-                if let Some(update) = cache_update {
-                    updates.push(update);
+                if let Some(extra) = extra {
+                    extras.push(extra);
                 }
 
                 // The first file with keys on this thread hands its map over as it is, so its
@@ -621,7 +754,7 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
                     }
                 }
 
-                (acc, patterns, diagnostics, updates)
+                (acc, patterns, diagnostics, extras)
             },
         )
         .reduce(
@@ -629,8 +762,8 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
             |a, b| {
                 // Merge the smaller map into the larger one for efficiency.
                 let (
-                    (mut target, mut target_patterns, mut target_diagnostics, mut target_updates),
-                    (source, source_patterns, source_diagnostics, source_updates),
+                    (mut target, mut target_patterns, mut target_diagnostics, mut target_extras),
+                    (source, source_patterns, source_diagnostics, source_extras),
                 ) = if a.0.len() > b.0.len() {
                     (a, b)
                 } else {
@@ -642,9 +775,9 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
                 }
                 target_patterns.extend(source_patterns);
                 target_diagnostics.extend(source_diagnostics);
-                target_updates.extend(source_updates);
+                target_extras.extend(source_extras);
 
-                (target, target_patterns, target_diagnostics, target_updates)
+                (target, target_patterns, target_diagnostics, target_extras)
             },
         );
 
@@ -660,7 +793,7 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
             .then_with(|| a.locations.cmp(&b.locations))
     });
 
-    Ok((
+    (
         CodeExtraction {
             keys: fluent_keys,
             patterns,
@@ -668,8 +801,8 @@ pub(super) fn extract_fluent_keys_with_cache<'c>(
             py_files_count: py_files.len(),
             py_files_with_keys: py_files_with_keys.load(Ordering::Relaxed),
         },
-        cache_updates,
-    ))
+        extras,
+    )
 }
 
 pub fn kwargs_from_key(fluent_key: &FluentKey) -> Vec<String> {
@@ -2278,5 +2411,203 @@ def handler(i18n, rows, maps):
 
         // A pattern that is not a valid glob is an error, not a silently ignored exclude.
         assert!(run(&["[unclosed"]).is_err());
+    }
+
+    /// Random numbers for the test below, the same on every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        /// One line of Python: a call in one of the forms the matcher reads, of one of a few
+        /// keys, or something else.
+        fn line(&mut self, out: &mut String) {
+            let key = format!("k{}", self.below(3));
+            let kwargs = [
+                "",
+                ", name=1",
+                ", count=2",
+                ", **data",
+                ", _path=\"pages/menu.ftl\"",
+                ", _path=folder",
+            ][self.below(6)];
+            let line = match self.below(16) {
+                0 | 1 => format!("i18n.get(\"{key}\"{kwargs})"),
+                2 => format!("i18n.get('{key}'{kwargs})"),
+                3 => format!("i18n.{key}(x=0{kwargs})"),
+                4 => format!("i18n.menu.{key}(x=0{kwargs})"),
+                5 => format!("self.i18n.get(\"{key}\"{kwargs})"),
+                6 => format!("L(\"{key}\"{kwargs})"),
+                7 => format!("i18n.get(f\"{key}\"{kwargs})"),
+                8 => format!("i18n.get(f\"k{{kind}}\"{kwargs})"),
+                9 => format!("i18n.get(\"k\" \"{}\"{kwargs})", &key[1..]),
+                10 => {
+                    format!("def f(i18n):\n    return i18n.get(\n        \"{key}\"{kwargs},\n    )")
+                }
+                11 => format!("i18n.get({key}{kwargs})"),
+                12 => "i18n.get(".to_string(),
+                13 => "List = LOG = 1".to_string(),
+                _ => "print(1)".to_string(),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    /// What `ftl rename` read before it found the calls in the walk of the extraction: the calls
+    /// of `site_key` from a second parse of each file, with the key as the file adds it.
+    fn key_sites_from_a_second_parse(
+        root: &Path,
+        options: ParseOptions<'_>,
+        site_key: &str,
+    ) -> Vec<(
+        PathBuf,
+        String,
+        Vec<crate::ftl::matcher::KeySite>,
+        Option<String>,
+    )> {
+        use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
+        let mut found = Vec::new();
+        for file in super::find_py_files(root, &empty_exclude_matcher(root)) {
+            let content = std::fs::read(&file.path).unwrap();
+            if !super::may_call_i18n_key(&content, options.i18n_keys) {
+                continue;
+            }
+            let Ok(source) = String::from_utf8(content) else {
+                continue;
+            };
+            let Ok(module) = crate::ftl::python_source::PythonModule::parse(&source) else {
+                continue;
+            };
+            let mut matcher = crate::ftl::matcher::I18nMatcher::new(
+                file.path.clone(),
+                &source,
+                options.default_ftl_file.to_path_buf(),
+                options.i18n_keys,
+                options.i18n_keys_prefix,
+                options.ignore_attributes,
+                options.ignore_kwargs,
+            )
+            .record_sites_of(site_key);
+            matcher.visit_body(module.suite());
+            module.walked(matcher.nesting);
+            let entry = matcher.fluent_keys.get(site_key).map(entry_summary);
+            if !matcher.sites.is_empty() || entry.is_some() {
+                let sites = std::mem::take(&mut matcher.sites);
+                found.push((file.path, source, sites, entry));
+            }
+        }
+        found
+    }
+
+    /// What `rename` reads of a key: its file, variables and first call.
+    fn entry_summary(key: &FluentKey) -> String {
+        format!(
+            "{} {} {:?} {:?} {:?}",
+            key.key,
+            key.path.display(),
+            super::kwargs_from_key(key),
+            key.source_location,
+            key.kwargs_unknown
+        )
+    }
+
+    /// The walk that records the calls for `ftl rename` extracts what `extract` does, and finds
+    /// the calls a second parse of each file found before.
+    #[test]
+    fn test_recording_sites_extracts_the_same_and_finds_the_same_calls_in_random_projects() {
+        static KEYS: LazyLock<FastHashSet<String>> =
+            LazyLock::new(|| FastHashSet::from_iter(["i18n".to_string(), "L".to_string()]));
+        static PREFIXES: LazyLock<FastHashSet<String>> =
+            LazyLock::new(|| FastHashSet::from_iter(["self".to_string()]));
+        let options = ParseOptions {
+            i18n_keys: &KEYS,
+            i18n_keys_prefix: &PREFIXES,
+            ignore_attributes: &EMPTY,
+            ignore_kwargs: &EMPTY,
+            default_ftl_file: &DEFAULT_FTL,
+        };
+        let site_keys = ["k0", "k1", "k2", "menu-k0", "k3"];
+
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let mut files_with_sites = 0;
+        for _ in 0..150 {
+            let temp = TempDir::new().unwrap();
+            for index in 0..1 + random.below(4) {
+                let mut source = String::new();
+                for _ in 0..random.below(6) {
+                    random.line(&mut source);
+                }
+                let dir = if index % 2 == 0 { "" } else { "pages/" };
+                let path = temp.path().join(format!("{dir}m{index}.py"));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, source).unwrap();
+            }
+            let site_key = site_keys[random.below(site_keys.len())];
+
+            let extracted = extract_fluent_keys(
+                temp.path(),
+                KEYS.clone(),
+                PREFIXES.clone(),
+                &EMPTY,
+                EMPTY.clone(),
+                EMPTY.clone(),
+                &DEFAULT_FTL,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+            let (recorded, key_sites) = super::extract_fluent_keys_recording_sites(
+                temp.path(),
+                &KEYS,
+                &PREFIXES,
+                &EMPTY,
+                &EMPTY,
+                &EMPTY,
+                &DEFAULT_FTL,
+                site_key,
+            )
+            .unwrap();
+
+            let summary = |extraction: &super::CodeExtraction| {
+                let mut keys = extraction
+                    .keys
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.path.as_ref().clone()))
+                    .collect::<Vec<_>>();
+                keys.sort();
+                (
+                    keys,
+                    extraction.patterns.clone(),
+                    extraction.diagnostics.clone(),
+                    extraction.py_files_count,
+                    extraction.py_files_with_keys,
+                )
+            };
+            assert_eq!(summary(&recorded), summary(&extracted), "{site_key}");
+
+            let expected = key_sites_from_a_second_parse(temp.path(), options, site_key);
+            let actual = key_sites
+                .into_iter()
+                .map(|file| {
+                    (
+                        file.path,
+                        file.source,
+                        file.sites,
+                        file.entry.as_ref().map(entry_summary),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{site_key}");
+            files_with_sites += actual.len();
+        }
+        // The projects are not all without calls of the key.
+        assert!(files_with_sites > 50, "{files_with_sites}");
     }
 }

@@ -107,8 +107,9 @@ there.
   hidden attribute on Windows, also when it is spelled in another case on a disk that ignores case. Writing it
   would drop what it holds.
 
-After rewriting, the code is scanned again to make sure the new key is found at the same calls, with the same
-keyword arguments and in the same file, and the locale files are parsed again.
+Each Python file is parsed once: the same pass extracts the keys and finds the calls to rewrite. After rewriting,
+each rewritten file is parsed again to make sure the new key is found at the same calls, with the same keyword
+arguments and in the same file, and the locale files are parsed again.
 
 ## F-string keys
 

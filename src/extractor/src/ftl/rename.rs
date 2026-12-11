@@ -4,9 +4,12 @@
 //! Everything is computed and checked in memory first: the edited code is matched again and the
 //! edited locales are parsed again. Only then are files written, so a refused rename changes
 //! nothing.
+//!
+//! Each Python file is parsed once to extract its keys and find the calls of the old key in the
+//! same walk; a file that is rewritten is parsed once more, to check the result.
 
 use crate::ftl::code_extractor::{
-    build_exclude_matcher, extract_fluent_keys, find_py_files, kwargs_from_key, may_call_i18n_key,
+    KeySites, extract_fluent_keys_recording_sites, kwargs_from_key, parse_python,
 };
 use crate::ftl::consts::LineEndings;
 use crate::ftl::diagnostics::KeyPattern;
@@ -16,7 +19,6 @@ use crate::ftl::matcher::{
     FluentEntry, FluentKey, I18nMatcher, KeySite, KeySiteForm, PathArgument,
 };
 use crate::ftl::process::serializer::generate_ftl;
-use crate::ftl::python_source::PythonModule;
 use crate::ftl::utils::{FastHashSet, FtlFileDiff};
 use anyhow::{Context, Result, bail};
 use common::{FtlWalk, ftl_files, parse_ftl, strip_bom, write_atomically};
@@ -185,17 +187,16 @@ fn rename_in_code(config: &RenameConfig, to: Option<&PathBuf>) -> Result<CodeRen
     let old = config.old_key.as_str();
     let new = config.new_key.as_str();
 
-    let extraction = extract_fluent_keys(
+    // The calls of the old key are found in the same walk that extracts the keys.
+    let (extraction, key_sites) = extract_fluent_keys_recording_sites(
         &config.code_path,
-        config.i18n_keys.clone(),
-        config.i18n_keys_prefix.clone(),
+        &config.i18n_keys,
+        &config.i18n_keys_prefix,
         &config.exclude_dirs,
-        config.ignore_attributes.clone(),
-        config.ignore_kwargs.clone(),
+        &config.ignore_attributes,
+        &config.ignore_kwargs,
         &config.default_ftl_file,
-        false,
-        None,
-        false,
+        old,
     )?;
     if !extraction.diagnostics.is_empty() {
         let mut message = format!(
@@ -223,11 +224,9 @@ fn rename_in_code(config: &RenameConfig, to: Option<&PathBuf>) -> Result<CodeRen
         .get(old)
         .map(|key| key.path.as_ref().clone());
 
-    let exclude_matcher = build_exclude_matcher(&config.code_path, &config.exclude_dirs)?;
-    let files = find_py_files(&config.code_path, &exclude_matcher);
-    let edited = files
-        .par_iter()
-        .map(|file| edit_file(config, to, &file.path))
+    let edited = key_sites
+        .into_par_iter()
+        .map(|file| edit_file(config, to, file))
         .collect::<Result<Vec<_>>>()?;
 
     let mut changes = Vec::new();
@@ -271,24 +270,23 @@ enum FileEdit {
     Refused(Vec<String>),
 }
 
-/// Rewrites the calls of the old key in one file. `None` when the file has none.
-fn edit_file(config: &RenameConfig, to: Option<&PathBuf>, path: &Path) -> Result<Option<FileEdit>> {
-    let content = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    if !may_call_i18n_key(&content, &config.i18n_keys) {
-        return Ok(None);
-    }
-    // Files that do not parse were reported by the extraction already.
-    let source = String::from_utf8(content)
-        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
-    let module = PythonModule::parse(&source)
-        .map_err(|err| anyhow::anyhow!("Failed to parse {}: {}", path.display(), err.message))?;
-
-    let mut matcher = matcher(config, path, &source).record_sites_of(&config.old_key);
-    matcher.visit_body(module.suite());
-    module.walked(matcher.nesting);
-    if matcher.sites.is_empty() {
+/// Rewrites the calls of the old key in one file, which the extraction found and parsed already.
+/// `None` when the file has none.
+fn edit_file(
+    config: &RenameConfig,
+    to: Option<&PathBuf>,
+    file: KeySites,
+) -> Result<Option<FileEdit>> {
+    let KeySites {
+        path,
+        source,
+        sites,
+        entry: old_entry,
+    } = file;
+    let path = path.as_path();
+    if sites.is_empty() {
         // Every call that adds a key records its site; a key without one would stay behind.
-        if matcher.fluent_keys.contains_key(&config.old_key) {
+        if old_entry.is_some() {
             bail!(
                 "Rename aborted, nothing was written: a call of `{}` in {} was not found to \
                  rewrite. Please report this.",
@@ -298,8 +296,6 @@ fn edit_file(config: &RenameConfig, to: Option<&PathBuf>, path: &Path) -> Result
         }
         return Ok(None);
     }
-    let old_entry = matcher.fluent_keys.get(&config.old_key).cloned();
-    let sites = std::mem::take(&mut matcher.sites);
 
     let mut edits = Vec::new();
     let mut refused = Vec::new();
@@ -504,7 +500,7 @@ fn verify_edited_code(
             path.display()
         )
     };
-    let module = PythonModule::parse(edited).map_err(|_| failure("does not parse"))?;
+    let module = parse_python(path, edited).map_err(|_| failure("does not parse"))?;
     let mut matcher = matcher(config, path, edited).record_sites_of(&config.new_key);
     matcher.visit_body(module.suite());
     module.walked(matcher.nesting);
@@ -2062,6 +2058,76 @@ mod tests {
             read(&temp, "code/app.py"),
             "i18n.get(\"greeting\")\ni18n.get(r'greeting')\n"
         );
+    }
+
+    /// A Python file is parsed once to extract its keys and find the calls of the old key; one
+    /// that is rewritten once more, to check the rewritten source; one without an i18n call not
+    /// at all.
+    #[test]
+    fn test_rename_parses_a_file_it_does_not_rewrite_once_and_one_it_rewrites_twice() {
+        use crate::ftl::code_extractor::python_parses;
+
+        let temp = project(&[
+            (
+                "code/app.py",
+                "i18n.get(\"hello\", name=1)\ni18n.get(\"other\")\n",
+            ),
+            ("code/pages/menu.py", "self.i18n.hello(name=2)\n"),
+            ("code/other.py", "i18n.get(\"other\")\ni18n.menu.title()\n"),
+            // Matches the old key only as a pattern, which is not rewritten.
+            ("code/status.py", "i18n.get(f\"hel{suffix}\")\n"),
+            ("code/plain.py", "print('no call here')\n"),
+            (
+                "locales/en/_default.ftl",
+                "hello = Hi { $name }\nother = Other\nmenu-title = Menu\n",
+            ),
+        ]);
+        const FILES: [&str; 5] = [
+            "app.py",
+            "pages/menu.py",
+            "other.py",
+            "status.py",
+            "plain.py",
+        ];
+        // How many times each file was parsed so far, next to its name.
+        let counts = || {
+            FILES.map(|file| {
+                let path = file
+                    .split('/')
+                    .fold(temp.path().join("code"), |path, part| path.join(part));
+                (file, python_parses::of(&path))
+            })
+        };
+        let all = |counts: [usize; 5]| std::array::from_fn::<_, 5, _>(|i| (FILES[i], counts[i]));
+        assert_eq!(counts(), all([0, 0, 0, 0, 0]));
+
+        let mut cfg = config(&temp, "hello", "greeting");
+        cfg.dry_run = true;
+        let report = rename(&cfg).unwrap();
+        assert_eq!(report.code_sites, 2);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(counts(), all([2, 2, 1, 1, 0]));
+
+        cfg.dry_run = false;
+        rename(&cfg).unwrap();
+        assert_eq!(counts(), all([4, 4, 2, 2, 0]));
+        assert_eq!(
+            read(&temp, "code/app.py"),
+            "i18n.get(\"greeting\", name=1)\ni18n.get(\"other\")\n"
+        );
+        assert_eq!(
+            read(&temp, "code/pages/menu.py"),
+            "self.i18n.greeting(name=2)\n"
+        );
+
+        // A refused rename stops before any file is rewritten, so nothing is parsed twice.
+        let before = tree(&temp);
+        let error = rename(&config(&temp, "greeting", "other"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already used in code"), "{error}");
+        assert_eq!(tree(&temp), before);
+        assert_eq!(counts(), all([5, 5, 3, 3, 0]));
     }
 
     #[test]

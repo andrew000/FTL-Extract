@@ -1,9 +1,8 @@
 use crate::types::MessageEntry;
 use anyhow::{Context, Result, bail};
 use common::{FastHashMap, IgnoreMarker};
-use common::{FtlWalk, ftl_files, line_column};
+use common::{FtlSyntaxError, FtlWalk, ftl_files, parse_ftl, strip_bom};
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Message, PatternElement, Resource};
-use fluent_syntax::parser::ParserError;
 use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::fmt::Write as _;
 use std::fs;
@@ -193,16 +192,18 @@ fn parse_cached_ftl_file(
     path: PathBuf,
 ) -> Result<CachedLocaleFile> {
     let locale_path = locales_path.join(locale);
+    // Without the byte order mark some editors write: the grammar has none, and the lines of the
+    // entries are counted in the same text the parser saw.
     let content = fs::read_to_string(&path)
+        .map(strip_bom)
         .with_context(|| format!("Failed to read FTL file: {}", path.display()))?;
-    let (resource, syntax_errors) = match fluent_syntax::parser::parse(content.clone()) {
+    // `parse_ftl` rather than the parser itself: nesting deep enough to overflow the stack is a
+    // syntax error of the file, not the end of the process.
+    let (resource, syntax_errors) = match parse_ftl(&content) {
         Ok(resource) => (resource, Vec::new()),
         Err((resource, errors)) => (
             resource,
-            errors
-                .into_iter()
-                .map(|error| syntax_parse_error(&content, error))
-                .collect(),
+            errors.into_iter().map(syntax_parse_error).collect(),
         ),
     };
     let entries = located_entries(content.as_str(), resource);
@@ -243,13 +244,11 @@ pub(crate) struct SyntaxParseError {
     pub(crate) message: String,
 }
 
-fn syntax_parse_error(content: &str, error: ParserError) -> SyntaxParseError {
-    let (line, column) = line_column(content, error.pos.start);
-
+fn syntax_parse_error(error: FtlSyntaxError) -> SyntaxParseError {
     SyntaxParseError {
-        line: Some(line),
-        column: Some(column),
-        message: error.kind.to_string(),
+        line: Some(error.line),
+        column: Some(error.column),
+        message: error.message,
     }
 }
 
@@ -429,6 +428,48 @@ fn take_identifier(value: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    /// The one file of the locale `en` with this content, read as `check` reads it.
+    fn parsed_file(content: &[u8]) -> CachedLocaleFile {
+        let temp = TempDir::new().unwrap();
+        let locale = temp.path().join("en");
+        fs::create_dir_all(&locale).unwrap();
+        let path = locale.join("_default.ftl");
+        fs::write(&path, content).unwrap();
+        parse_cached_ftl_file(temp.path(), "en", path).unwrap()
+    }
+
+    #[test]
+    fn test_a_byte_order_mark_is_not_a_syntax_error() {
+        let file = parsed_file("\u{feff}hello = Hello\nbye = Bye\n".as_bytes());
+
+        assert_eq!(file.syntax_errors, Vec::new());
+        let keys: Vec<_> = file
+            .messages
+            .iter()
+            .map(|message| (message.key.as_str(), message.line))
+            .collect();
+        assert_eq!(keys, [("hello", Some(1)), ("bye", Some(2))]);
+    }
+
+    #[test]
+    fn test_nesting_that_would_overflow_the_stack_is_a_syntax_error() {
+        // 50 000 levels end the process inside the parser when it is given the file as it is.
+        let depth = 50_000;
+        let content = format!(
+            "ok = Fine\ndeep = {}$x{}\n",
+            "{ ".repeat(depth),
+            " }".repeat(depth)
+        );
+
+        let file = parsed_file(content.as_bytes());
+
+        assert_eq!(file.syntax_errors.len(), 1, "{:?}", file.syntax_errors);
+        let error = &file.syntax_errors[0];
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("nested deeper"), "{error:?}");
+    }
 
     #[test]
     fn test_entry_starts_use_real_source_lines() {

@@ -41,6 +41,14 @@ pub fn check_kwargs_with_cache(
     let mut mismatches = Vec::new();
     for locale in cache.checked_locales() {
         let locale_messages = read_locale_messages_with_ast(cache, locale);
+        let ftl_kwargs_by_key = locale_messages.kwargs_by_key(
+            extracted
+                .keys
+                .iter()
+                .filter(|code_key| code_key.kwargs_unknown.is_none())
+                .map(|code_key| code_key.key.as_str()),
+        );
+        let no_kwargs = FastHashSet::default();
 
         for code_key in &extracted.keys {
             if code_key.kwargs_unknown.is_some() {
@@ -64,16 +72,16 @@ pub fn check_kwargs_with_cache(
             }
 
             let code_kwargs = code_key.kwargs.iter().cloned().collect::<FastHashSet<_>>();
-            let ftl_kwargs = locale_messages
-                .message_kwargs(locale_message.key)
-                .unwrap_or_default();
+            let ftl_kwargs = ftl_kwargs_by_key
+                .get(locale_message.key)
+                .unwrap_or(&no_kwargs);
 
             let mut missing_kwargs = ftl_kwargs
                 .difference(&code_kwargs)
                 .cloned()
                 .collect::<Vec<_>>();
             let mut unused_kwargs = code_kwargs
-                .difference(&ftl_kwargs)
+                .difference(ftl_kwargs)
                 .cloned()
                 .collect::<Vec<_>>();
             missing_kwargs.sort();

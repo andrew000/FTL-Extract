@@ -221,7 +221,7 @@ mod tests {
         };
         assert_eq!(
             generate_ftl(&[key]),
-            "# old-rules =\n#     Rule one.\n#     Rule two.\n\n"
+            "# old-rules =\n#     Rule one.\n#     Rule two.\n"
         );
     }
 
@@ -276,7 +276,7 @@ mod tests {
         super::comment_ftl_key(&mut key);
         assert_eq!(
             generate_ftl(&[key]),
-            "# msg =\n#     Line one.\n#\n#     Line two.\n\n"
+            "# msg =\n#     Line one.\n#\n#     Line two.\n"
         );
         assert_round_trip(source);
     }

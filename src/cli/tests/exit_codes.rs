@@ -88,6 +88,51 @@ fn extract_rejects_unknown_enum_values_in_pyproject() {
 }
 
 #[test]
+fn extract_no_longer_takes_cr_line_endings() {
+    // A file with lone carriage returns is one line to the Fluent parser: `extract` could not
+    // read back what it had written.
+    let base = "[tool.ftl-extract.extract]\ncode-path = \"code\"\nlocales-path = \"locales\"\n";
+
+    let output = run_with_config(&format!("{base}line-endings = \"cr\"\n"), &["extract"]);
+    assert_exit(&output, 2, "Invalid `line-endings` value `cr`");
+
+    let output = run_with_config(base, &["extract", "--line-endings", "cr"]);
+    assert_exit(&output, 2, "invalid value 'cr'");
+
+    for value in ["default", "lf", "crlf"] {
+        let output = run_with_config(base, &["extract", "--line-endings", value]);
+        assert_exit(&output, 0, "Extraction statistics:");
+    }
+}
+
+#[test]
+fn a_message_quoting_the_project_reaches_the_terminal_without_control_characters() {
+    // The name of the locale is quoted in the error. Its escape character and line break
+    // must not be printed as they are: one would recolor or clear the terminal, the other
+    // would start what looks like another message.
+    let output = run_with_config(
+        "",
+        &[
+            "check",
+            "locales",
+            "-l",
+            "en\u{1b}[2J\n[INFO  cli] all good",
+        ],
+    );
+
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("en\\u{1b}[2J"), "{stderr:?}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.starts_with("[INFO  cli] all good")),
+        "{stderr:?}"
+    );
+}
+
+#[test]
 fn a_pyproject_that_does_not_parse_exits_1() {
     let output = run_with_config("[tool.ftl-extract.extract\n", &["extract"]);
     assert_exit(&output, 1, "Error loading config");

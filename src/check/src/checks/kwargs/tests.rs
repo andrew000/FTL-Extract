@@ -532,3 +532,28 @@ fn test_check_kwargs_skips_comments_in_locale_files() {
 
     assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
 }
+
+/// Each message references the next one and the code calls all of them. One key at a time, the
+/// rest of the chain is read again for every key.
+#[test]
+fn test_check_kwargs_reads_a_long_chain_of_references_once() {
+    const LENGTH: usize = 20_000;
+    let temp = TempDir::new().unwrap();
+    let mut code = String::new();
+    let mut messages = String::new();
+    for index in 0..LENGTH {
+        code.push_str(&format!("i18n.get(\"k{index}\", name=1)\n"));
+        messages.push_str(&format!("k{index} = {{ k{} }}\n", index + 1));
+    }
+    code.push_str("i18n.get(\"plain\", name=1)\n");
+    messages.push_str(&format!("k{LENGTH} = {{ $name }}\nplain = Text\n"));
+    write(&temp.path().join("code/app.py"), &code);
+    write(&temp.path().join("locales/uk/_default.ftl"), &messages);
+
+    let result = check_kwargs(config(&temp, vec!["uk".to_string()])).unwrap();
+
+    assert!(result.extraction_errors.is_empty());
+    assert_eq!(result.mismatches.len(), 1, "{:?}", result.mismatches.len());
+    assert_eq!(result.mismatches[0].key, "plain");
+    assert_eq!(result.mismatches[0].unused_kwargs, vec!["name"]);
+}

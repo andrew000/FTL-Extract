@@ -7,7 +7,8 @@ use fluent_syntax::ast::{
 /// Serializes `fluent_keys` in `position` order.
 ///
 /// The output is byte for byte what `fluent_syntax::serializer` writes for the same entries
-/// (without junk), but the entries are read in place: no `Resource` is built, so nothing is
+/// (without junk), less the empty line it leaves at the end of a file whose last entry is a
+/// standalone comment. The entries are read in place: no `Resource` is built, so nothing is
 /// moved out of or cloned from its `Arc`, and the caller decides when the keys are freed.
 pub(crate) fn generate_ftl(fluent_keys: &[FluentKey]) -> String {
     // Only the position, the name and the entry matter from here on. Sorting those instead
@@ -30,6 +31,13 @@ pub(crate) fn generate_ftl(fluent_keys: &[FluentKey]) -> String {
     let mut writer = Writer::with_capacity(entries.len() * 96);
     for (_, _, _, entry) in entries {
         writer.entry(entry);
+    }
+
+    // A standalone comment is followed by a blank line, which keeps it from becoming the
+    // comment of the next entry. After the last entry there is nothing to keep it from, and
+    // the file would only end in an empty line, as it does once its last key is commented out.
+    if writer.buffer.ends_with("\n\n") {
+        writer.buffer.pop();
     }
     writer.buffer
 }
@@ -430,7 +438,7 @@ mod tests {
         let ftl_output = super::generate_ftl(&fluent_keys);
         assert!(matches!(shared.entry.as_ref(), FluentEntry::Message(_)));
         let expected_output =
-            "message = Test message.\n-term = Test term.\n\n# This is a comment.\n\n";
+            "message = Test message.\n-term = Test term.\n\n# This is a comment.\n";
         assert_eq!(ftl_output, expected_output);
     }
 
@@ -502,11 +510,34 @@ mod tests {
             })
             .collect();
 
-        let upstream = fluent_syntax::serializer::serialize_with_options(
+        let mut upstream = fluent_syntax::serializer::serialize_with_options(
             &fluent_syntax::ast::Resource { body },
             fluent_syntax::serializer::Options { with_junk: false },
         );
+        // The one difference: upstream ends a file whose last entry is a standalone comment
+        // with an empty line.
+        if upstream.ends_with("\n\n") {
+            upstream.pop();
+        }
         (super::generate_ftl(&keys), upstream)
+    }
+
+    #[test]
+    fn test_generate_ftl_does_not_end_a_file_with_an_empty_line() {
+        // What is left once the last key of a file is commented out.
+        let (ours, _) = both_serializations("hello = Hello\n\n# old = Old\n");
+        assert_eq!(ours, "hello = Hello\n\n# old = Old\n");
+
+        // Writing it again changes nothing.
+        let (again, _) = both_serializations(&ours);
+        assert_eq!(again, ours);
+        // Between two comments the empty lines stay as upstream writes them.
+        let (only_comments, _) = both_serializations("# one\n\n# two\n");
+        assert_eq!(only_comments, "# one\n\n\n# two\n");
+
+        // A file that ends in a message is written as before.
+        let (message_last, _) = both_serializations("# note\n\nhello = Hello\n");
+        assert_eq!(message_last, "# note\n\nhello = Hello\n");
     }
 
     #[test]

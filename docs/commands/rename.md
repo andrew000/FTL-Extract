@@ -82,9 +82,25 @@ there.
 - a call cannot be rewritten: its key is split across several string literals (`"menu-" "title"`), its `_path=` is
   not a string literal while `--to` is given, or it goes through attributes and the new name cannot be attributes
   (see above);
-- `--to` goes up out of the locale directory, has an empty or `.` segment (`./menu.ftl`), or is not a `.ftl` file;
-- the `--to` file exists but is not read: hidden, ignored by a `.gitignore` or `.ignore` file, or spelled in
-  another case on a case-insensitive disk. Writing it would drop what it holds.
+- `--to` goes up out of the locale directory, has an empty or `.` segment (`./menu.ftl`), holds a backslash or a
+  quote (write `pages/menu.ftl`, also on Windows), or is not a `.ftl` file;
+- `--to` is in a hidden directory, one whose name starts with `.`, such as `.drafts/menu.ftl`: `ftl` reads no files
+  there, so the next `ftl extract` could not merge into the file. It is the
+  [rule `_path=` has](../concepts/file-layout.md#choosing-a-file-with-_path);
+- the `--to` file would be a new file that differs only in case from a file of a locale, in the whole path:
+  `Menu.ftl` next to `menu.ftl`, `Pages/menu.ftl` next to `pages/menu.ftl`. The names are compared, on every
+  platform and in every locale `ftl rename` reads, whether or not that locale defines the message. It is
+  the rule [`ftl extract`](../concepts/file-layout.md#files-ftl-extract-does-not-overwrite) has, with its message:
+  `Menu.ftl and menu.ftl: differ only in case, which is one file on Windows and macOS; refusing to write them`.
+  A `--to` spelled exactly as a file that exists moves the message into that file, also when another file next to
+  it differs only in case;
+- a directory of the `--to` file would be a new one that differs only in case from a directory of a locale, at any
+  level: `Pages/new.ftl` next to a directory `pages`, with or without `.ftl` files in it. The message is
+  `Pages and pages: differ only in case, which is one directory on Windows and macOS; refusing to write into them`.
+  A directory spelled as one that exists is that directory, also when another next to it differs only in case.
+  Ignored directories are not compared;
+- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, also when it is
+  spelled in another case on a disk that ignores case. Writing it would drop what it holds.
 
 After rewriting, the code is scanned again to make sure the new key is found at the same calls, with the same
 keyword arguments and in the same file, and the locale files are parsed again.

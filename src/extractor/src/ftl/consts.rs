@@ -46,10 +46,13 @@ pub enum CommentsKeyModes {
     Warn,
 }
 
+/// How lines end in the `.ftl` files `ftl` writes.
+///
+/// There is no `CR`: a lone `\r` does not end a line in Fluent, so a file written that way is
+/// one long line that no longer parses.
 #[derive(PartialEq, Clone, Debug, clap::ValueEnum)]
 pub enum LineEndings {
     Default,
     LF,
-    CR,
     CRLF,
 }

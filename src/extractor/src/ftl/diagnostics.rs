@@ -1,3 +1,4 @@
+use common::terminal_safe;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -11,8 +12,16 @@ pub struct CodeLocation {
 }
 
 impl fmt::Display for CodeLocation {
+    /// `path:line:column`. The path is a file name from the project, so a control character
+    /// in it is written as `\u{…}` instead of reaching the terminal.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.path.display(), self.line, self.column)
+        write!(
+            f,
+            "{}:{}:{}",
+            terminal_safe(&self.path.display().to_string()),
+            self.line,
+            self.column
+        )
     }
 }
 
@@ -77,6 +86,8 @@ pub enum ExtractionDiagnosticKind {
     InvalidPath,
     /// A key that is not a Fluent identifier, so it cannot be written to a `.ftl` file as it is.
     InvalidKey,
+    /// A keyword argument that is not a Fluent identifier, so it cannot be a `{ $variable }`.
+    InvalidKwarg,
     /// A Python file could not be parsed.
     ParseError,
     /// A Python file could not be opened or mapped into memory.
@@ -92,6 +103,7 @@ impl ExtractionDiagnosticKind {
             Self::KeyMessageConflict => "key-message-conflict",
             Self::InvalidPath => "invalid-path",
             Self::InvalidKey => "invalid-key",
+            Self::InvalidKwarg => "invalid-kwarg",
             Self::ParseError => "parse-error",
             Self::ReadError => "read-error",
             Self::InvalidUtf8 => "invalid-utf8",
@@ -219,12 +231,23 @@ mod tests {
     }
 
     #[test]
+    fn test_location_display_escapes_control_characters_in_the_path() {
+        let location = CodeLocation {
+            path: PathBuf::from("app/\u{1b}[2J\u{1b}[31mx.py"),
+            line: 1,
+            column: 2,
+        };
+        assert_eq!(location.to_string(), "app/\\u{1b}[2J\\u{1b}[31mx.py:1:2");
+    }
+
+    #[test]
     fn test_conflicts_are_not_file_errors() {
         for kind in [
             ExtractionDiagnosticKind::KeyPathConflict,
             ExtractionDiagnosticKind::KeyMessageConflict,
             ExtractionDiagnosticKind::InvalidPath,
             ExtractionDiagnosticKind::InvalidKey,
+            ExtractionDiagnosticKind::InvalidKwarg,
         ] {
             assert!(!kind.is_file_error(), "{}", kind.as_str());
         }
@@ -244,6 +267,7 @@ mod tests {
             ExtractionDiagnosticKind::KeyMessageConflict,
             ExtractionDiagnosticKind::InvalidPath,
             ExtractionDiagnosticKind::InvalidKey,
+            ExtractionDiagnosticKind::InvalidKwarg,
             ExtractionDiagnosticKind::ParseError,
             ExtractionDiagnosticKind::ReadError,
             ExtractionDiagnosticKind::InvalidUtf8,
@@ -256,6 +280,7 @@ mod tests {
                 "key-message-conflict",
                 "invalid-path",
                 "invalid-key",
+                "invalid-kwarg",
                 "parse-error",
                 "read-error",
                 "invalid-utf8"

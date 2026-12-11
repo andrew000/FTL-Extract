@@ -49,6 +49,31 @@ The stub also declares `I18nContext`, with the methods of
 [aiogram-i18n](https://github.com/aiogram/i18n)'s context (`get`, `set_locale`, `use_locale`, `use_context`,
 `set_context`), and `L: LazyFactory` for lazy strings.
 
+## Keys and variables Python cannot name
+
+Fluent allows names Python does not. So that one such key does not break the stub for every other, `ftl stub` leaves
+it out and logs a warning; the key still works as `i18n.get("key")`.
+
+| In the `.ftl` file                    | In the stub                                             |
+|---------------------------------------|---------------------------------------------------------|
+| `class = …`, `menu-import = …`        | Left out: a part of the key is a Python keyword.        |
+| `error-404 = …`                       | Left out: `404` is not a Python name.                   |
+| `a--b = …`, `trailing- = …`           | Left out: a part of the key is empty.                   |
+| `menu-__init__ = …`                   | Left out: `__` at the start is special in a class.      |
+| `get = …`, `set_locale-done = …`      | Left out: the key starts with an attribute of `I18nContext` or `LazyFactory`. |
+| `transfer = From { $from }`           | `def transfer(**kwargs: Any)`: `from` is a keyword.     |
+| `user = Hi { $user-name }`            | `def user(**kwargs: Any)`: `user-name` is not a name.   |
+
+A variable that is left out of the signature is still accepted through `**kwargs`, as
+`i18n.transfer(**{"from": account})`. A variable called `kwargs` is left out as well, without a warning: `**kwargs`
+already takes it.
+
+```
+[WARN  stub::tree] Key `menu-import` is left out of the stub: `import` is a Python keyword. It is still available as `i18n.get("menu-import")`.
+```
+
+Control characters in a translation are written into the `Literal[...]` as escapes such as `\x1b`.
+
 ## Using the stub
 
 Import the stub classes only while type checking:

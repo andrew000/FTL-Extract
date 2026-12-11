@@ -1,5 +1,130 @@
 # Changelog
 
+## Unreleased
+
+This is a security release. It holds breaking changes although it is a patch version, and that is on purpose:
+the fixes have to reach those who pinned `~=0.13.0`. If CI fails after the update, the cause is most likely one of
+the entries under "Breaking changes" below.
+
+### Security
+
+- The extraction cache was written through symlinks (CWE-59). A repository with `.ftl-extract-cache` or the cache
+  file committed as a symlink made `ftl extract`, and `ftl check` with `--code-path`, overwrite the file the link
+  points to with the cache, or create `.gitignore` and the cache file in the linked directory. Now the cache is
+  written to a temporary file and renamed into place, which replaces a link instead of following it; a cache
+  directory or cache file that is a symlink or junction, or a cache file that is not a regular file, turns the
+  cache off for the run with an error in the log; and `.gitignore` is only ever created, never opened.
+- A cache file of ten bytes ended the process: a length read from the file was allocated as it was, up to
+  `memory allocation of 9223372036854775807 bytes failed`, which no error handling catches. A cache may now ask for
+  no more memory than its own size allows, a file with bytes left over is not a cache, and a cache file larger
+  than 128 MiB or one that is not a regular file (a link to `/dev/zero`) is not read. Such a file is ignored and the
+  sources are read again.
+- Deeply nested input overflowed the stack and ended the process, in every command that reads the file:
+  - Python: 1 500 nested parentheses, brackets, calls, attributes or operators in one file, which is 3 KB.
+    `--allow-parse-errors` did not help. Such a file is now read like any other: the parser and the code that walks
+    its result get more stack as they go down. Nested f-strings are read too, but slowly: the time grows with the
+    square of the depth, to seconds for a few hundred kilobytes of them. That is not a crash, and Python code has no
+    limit on its depth yet.
+  - `.ftl`: 10 000 nested `{ { … } }`, which is 40 KB. Placeables and call arguments nested deeper than 100 levels
+    are now a syntax error with a line and a column, in `ftl extract`, `ftl check`, `ftl stub`, `ftl stats` and
+    `ftl rename`.
+  - `.ftl`: a chain of 200 000 messages that each reference the next. The variables of a message are now collected
+    without recursion. `ftl stub` and `ftl check` (`variables`, `kwargs`) also work them out for all messages
+    together: one message at a time, the rest of the chain was read again for every message, which on such a file
+    took minutes.
+- File names, locale names, keys and translations were printed as they are, so an escape sequence in one of them
+  reached the terminal or the CI log: it could clear the screen, recolor or hide what follows, and a line break could
+  forge a line of output. Now every log message, the `terminal` and `github` formats of `ftl check`, the table of
+  `ftl stats` and the locations in extraction errors print control characters as `\u{…}`, and the further lines of
+  a log message are indented. A diff from `--diff` is escaped the same way on a terminal and stays byte for byte
+  when it is redirected. In the paths, locale names, keys and messages of `ftl check`, the locale names of
+  `ftl stats` and the locations in extraction errors, the characters that set the direction of text (U+061C,
+  U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) are printed as `\u{…}` too: one of them can make a file name read
+  as another. Translations keep them, as Arabic and Hebrew text needs them.
+- CI: every action is pinned to a commit, `uv` to a version, `ci.yml` has `permissions: contents: read`, and the
+  release build no longer restores a cargo cache, so nothing but the sources goes into what is uploaded to PyPI.
+- `serde_json` is updated to `1.0.157` (RUSTSEC-2026-0649, -0650, -0659; `ftl` only writes JSON, so they were not
+  reachable), `serde` to a version that is not yanked, and `smallvec` goes from `2.0.0-rc.1` back to the stable
+  `1.x`.
+
+### Breaking changes
+
+- `--line-endings cr` and `line-endings = "cr"` are gone. Fluent does not end a line at a lone carriage return, so
+  a file written that way was one message to the next run, which then added every key again. The flag now fails
+  with clap's `invalid value` error and the key with `Invalid `line-endings` value `cr``; `default`, `lf` and
+  `crlf` stay.
+- A keyword argument that is not a Fluent variable name, such as `i18n.get("hello", _count=1)`, is an
+  `invalid-kwarg` error: it aborts `ftl extract` before it writes anything, and `ftl check` reports it as an
+  `extraction` error. Before, `ftl extract` wrote `hello = hello{ $_count }`, which does not parse, and failed on
+  its own output from the next run on. Rename the argument, or list it in `ignore-kwargs` if it is not a variable.
+- `ftl extract` no longer overwrites a `.ftl` file it did not read. A `_path=` that names a file in a hidden
+  directory, or a file a `.gitignore` or `.ignore` excludes, was written as a new file and lost
+  every translation in it; so was, on Windows and macOS, an existing `menu.ftl` named as `_path="Menu.ftl"`. Now the
+  run stops with `… exists but is not one of the .ftl files `ftl` reads …; refusing to overwrite it`. Two files to
+  write that differ only in the case of their names are refused on every platform when at least one is new. So is
+  a new file in a directory that differs only in case from another directory of the locale, at any level:
+  `_path="Pages/new.ftl"` next to `pages/menu.ftl` or an empty `pages`, or next to `_path="pages/b.ftl"` when
+  neither directory exists yet. On Windows and macOS such a file was written into `pages` and the next run refused
+  the project; now the first run stops with `Pages and pages: differ only in case, which is one directory on
+  Windows and macOS; refusing to write into them`. Two such directories that both exist are left alone, and a file
+  spelled as either goes into it. An ignored directory is not compared, as the files in it are not read.
+- A `_path=` in a hidden directory, one whose name starts with `.`, is an `invalid-path` error:
+  `_path=".drafts/menu.ftl"`, `_path=".drafts"`, `_path="pages/.drafts/menu.ftl"`. `ftl` does not go into hidden
+  directories when it reads a locale, so it could never merge into such a file: `0.13.0` wrote it anew on every
+  run, over the translations in it. Stopping only when the file exists would let the first run create it and every
+  later run fail, so the call is refused whether or not the file is there, and `ftl check` reports it as an
+  `extraction` error. `ftl rename --to` refuses such a path the same way. A `.ftl` file whose own name starts with
+  `.` is read like any other and stays allowed: `_path=".menu.ftl"`. Move the files out of the hidden directory
+  and name the new place.
+- `ftl rename --to` refuses a new file that differs only in case from a file of a locale, by the same comparison of
+  names as `ftl extract`: `--to Menu.ftl` next to `menu.ftl`, `--to Pages/menu.ftl` next to `pages/menu.ftl`.
+  Before, on a disk that tells such names apart (Linux), it created the second file and wrote `_path="Menu.ftl"`
+  into the code, the very pair `ftl extract` refuses to create and Windows and macOS hold as one file. Every
+  locale `ftl rename` reads is checked before anything is written. A `--to` spelled exactly as an existing file
+  still moves the message into it, also where two files that differ only in case already exist. The directories of
+  `--to` are compared as `ftl extract` compares them: `--to Pages/new.ftl` next to a directory `pages` is refused,
+  where before it created the file in `pages` on Windows and macOS and left `_path="Pages/new.ftl"` in the code for
+  the next `ftl extract` to refuse.
+- `ftl stub` leaves out what Python cannot name, with a warning each, instead of writing a stub that is a syntax
+  error for the type checker: a key with a part that is a keyword (`class`, `menu-import`), starts with a digit
+  (`error-404`), is empty (`a--b`, `trailing-`) or starts with `__`; a key whose first part is an attribute of
+  `I18nContext` or `LazyFactory` (`get`, `set_locale`, …); and, in a signature, a variable that is a keyword or
+  holds a `-` (`$from`, `$user-name`) or is called `kwargs`. Such a variable is still accepted through `**kwargs`.
+- `ftl extract` and `ftl rename` no longer end a file whose last entry is a comment with an empty line. Files that
+  end in a commented-out key lose that line the next time they are written.
+
+### Fixed
+
+- Files `ftl` wrote became readable by their owner only (`0600`) on Linux and macOS, since `0.12.0`: `.ftl` files,
+  the stub and its JSON tree, and with `ftl rename` the Python files, which also lost their executable bit. A
+  rewritten file now keeps its permissions, and a new file gets `0666` less the umask. The temporary file a rewrite
+  goes through is created with the permissions of the file it replaces, so it is never readable by more users.
+- `ftl extract` commented out a message that is referenced only from an attribute of another message, such as
+  `.title = { tooltip }`, although `ftl check --check stale` counts it as used; the next `ftl check` then reported
+  a missing reference. References from attributes now keep a message, for both commands.
+- A `.ftl` file that starts with a byte order mark was a syntax error at `1:1`. The mark is now skipped.
+- `-l en -l en` processed the locale twice, at the same time: the files were written twice and the statistics
+  doubled. A locale named twice is processed once.
+- On Linux and macOS `_path="pages\\menu.ftl"` made a file named `pages\menu.ftl`, and a directory on Windows.
+  `\` now separates directories on every platform, as it already did for the `_path` checks.
+- `ftl stub` wrote control characters of a translation into the stub as they are; a NUL byte made Python refuse
+  the file. They are written as `\x00` escapes now. Its syntax errors name the line and the column.
+
+### Performance
+
+- `ftl extract` is slower than in `0.13.0` when it has to go through the locales: by 6% to 16% in the benchmarks
+  of the repository, and not measurably where most Python files hold no keys. The time goes into what this release
+  adds: the checks before a file is written, and following references from attributes. A run that finds everything
+  in the cache and nothing to do is as fast as before. In absolute numbers that is fractions of a millisecond, and
+  a millisecond for thousands of keys: 0.07 ms more for 500 keys in one locale, 1.1 ms more for 2 000 keys in ten
+  locales.
+
+### Internal
+
+- CI: a new workflow, `macos-test.yml`, runs `cargo test --workspace` on macOS. It starts only by hand
+  (`gh workflow run macos-test.yml --ref <branch>`): the tests otherwise run on Linux alone, and the release only
+  runs `ftl --version` on the macOS wheels.
+
 ## 0.13.0 — 2026-12-06
 
 ### Security

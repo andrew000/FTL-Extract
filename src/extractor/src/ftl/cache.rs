@@ -218,16 +218,59 @@ pub(super) fn cache_file_path(cache_path: Option<&Path>) -> PathBuf {
     }
 }
 
+/// A cache file larger than this is not read. The cache of a project with a hundred thousand
+/// keys takes a few megabytes.
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Why the cache must not be read from or written to `path`, if so.
+///
+/// The cache path is inside the project, which `ftl` may run on without trusting it, e.g. in CI
+/// on a pull request. A symlink committed there, as the cache file or as its directory, would
+/// make the run read, overwrite or create a file somewhere else (CWE-59), so neither is
+/// followed. A junction on Windows counts as a symlink.
+pub(super) fn unusable_cache_path(path: &Path) -> Option<String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Some(format!(
+            "the cache directory {} is a symbolic link",
+            parent.display()
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Some(format!(
+            "the cache file {} is a symbolic link",
+            path.display()
+        )),
+        Ok(metadata) if !metadata.is_file() => Some(format!(
+            "the cache path {} is not a regular file",
+            path.display()
+        )),
+        _ => None,
+    }
+}
+
 /// Gives a cache directory named like the default one a `.gitignore` that ignores everything
 /// in it, as pytest does for `.pytest_cache`, so the cache is never committed by accident. A
 /// directory or file with another name is left alone.
+///
+/// The file is only ever created, never opened: whatever is at that name already, a dangling
+/// symlink included, stays as it is.
 fn ignore_default_cache_dir(dir: &Path) {
+    use std::io::Write;
+
     if dir.file_name() != Some(std::ffi::OsStr::new(DEFAULT_CACHE_DIR)) {
         return;
     }
     let gitignore = dir.join(".gitignore");
-    if !gitignore.exists()
-        && let Err(err) = fs::write(&gitignore, "# Created by ftl-extract.\n*\n")
+    let created = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&gitignore)
+        .and_then(|mut file| file.write_all(b"# Created by ftl-extract.\n*\n"));
+    if let Err(err) = created
+        && err.kind() != std::io::ErrorKind::AlreadyExists
     {
         error!(target: "extractor:code", "Failed to write {}: {}", gitignore.display(), err);
     }
@@ -245,39 +288,72 @@ pub(super) fn file_modified_ns(metadata: &fs::Metadata) -> u128 {
         .map_or(0, |duration| duration.as_nanos())
 }
 
+/// The cache stored at `path`, or an empty one when there is none that fits `options`.
+///
+/// The file may come from anywhere, a shared CI cache for one, so it is read as untrusted data:
+/// only a regular file of a sane size, and decoded with a limit on what it may allocate.
+/// [`unusable_cache_path`] is the caller's check that the path may be used at all.
 pub(super) fn load_cache(path: &Path, options: &CacheOptions, clear_cache: bool) -> CacheFile {
+    let empty = || CacheFile {
+        schema_version: CACHE_SCHEMA_VERSION,
+        options: options.clone(),
+        files: FastHashMap::default(),
+        locales: FastHashMap::default(),
+    };
+
     if clear_cache {
+        // Removes a symlink itself, never what it points to.
         let _ = fs::remove_file(path);
     }
 
+    let readable = fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_CACHE_BYTES);
+    if !readable {
+        return empty();
+    }
     let Ok(content) = fs::read(path) else {
-        return CacheFile {
-            schema_version: CACHE_SCHEMA_VERSION,
-            options: options.clone(),
-            files: FastHashMap::default(),
-            locales: FastHashMap::default(),
-        };
+        return empty();
     };
 
-    let config = bincode_next::config::standard();
-    match bincode_next::decode_from_slice::<CacheFile, _>(&content, config) {
-        Ok((cache, len))
-            if len == content.len()
-                && cache.schema_version == CACHE_SCHEMA_VERSION
-                && cache.options == *options =>
+    match decode_cache(&content) {
+        Some(cache)
+            if cache.schema_version == CACHE_SCHEMA_VERSION && cache.options == *options =>
         {
             cache
         }
-        _ => CacheFile {
-            schema_version: CACHE_SCHEMA_VERSION,
-            options: options.clone(),
-            files: FastHashMap::default(),
-            locales: FastHashMap::default(),
-        },
+        _ => empty(),
     }
 }
 
+/// Decodes a cache file, or `None` when it is not one.
+///
+/// Every length in the file is a claim on memory, and without a limit ten crafted bytes ask
+/// for an allocation that aborts the process. What a real cache needs is in proportion to its
+/// size, so that is what decoding may allocate.
+fn decode_cache(content: &[u8]) -> Option<CacheFile> {
+    use bincode_next::de::read::{Reader, SliceReader};
+    use bincode_next::de::{Decoder, DecoderImpl};
+
+    // In memory an entry takes up to 8 times its encoded size; twice that, and room for the
+    // fixed parts, is allowed.
+    let allowed = content.len().saturating_mul(16).saturating_add(1024 * 1024);
+
+    // The limit is a constant of the configuration type. To tie it to the size of this file,
+    // the decoder gets the highest one and starts with all but `allowed` of it used up.
+    let config = bincode_next::config::standard().with_limit::<{ usize::MAX }>();
+    let mut decoder = DecoderImpl::new(SliceReader::new(content), config, ());
+    decoder.claim_bytes_read(usize::MAX - allowed).ok()?;
+
+    let cache = <CacheFile as Decode<()>>::decode(&mut decoder).ok()?;
+    // Bytes left over mean the file is something else.
+    decoder.reader().peek_u8().is_none().then_some(cache)
+}
+
 pub(super) fn save_cache(path: &Path, cache: &CacheFile) {
+    if let Some(problem) = unusable_cache_path(path) {
+        error!(target: "extractor:code", "Not writing the cache: {problem}.");
+        return;
+    }
     if let Some(parent) = path.parent()
         && let Err(err) = fs::create_dir_all(parent)
     {
@@ -291,7 +367,8 @@ pub(super) fn save_cache(path: &Path, cache: &CacheFile) {
     let config = bincode_next::config::standard();
     match bincode_next::encode_to_vec(cache, config) {
         Ok(content) => {
-            if let Err(err) = fs::write(path, content) {
+            // Renamed into place: a symlink that appears at `path` is replaced, not followed.
+            if let Err(err) = common::write_atomically(path, &content) {
                 error!(target: "extractor:code", "Failed to write cache {}: {}", path.display(), err);
             }
         }
@@ -692,6 +769,168 @@ mod tests {
             let loaded = cached_file_to_keys(&keys_to_cached_file(1, 2, &keys, &[]));
             assert_eq!(loaded["hello"].kept_call_has_double_star(), expected);
         }
+    }
+
+    fn cache_with_keys(files: usize, keys_per_file: usize) -> CacheFile {
+        let mut cache = CacheFile {
+            schema_version: CACHE_SCHEMA_VERSION,
+            options: options("_default.ftl"),
+            files: FastHashMap::default(),
+            locales: FastHashMap::default(),
+        };
+        for file in 0..files {
+            let mut keys = FastHashMap::default();
+            for index in 0..keys_per_file {
+                let mut key = fluent_key();
+                key.key = format!("k{index}");
+                keys.insert(key.key.clone(), key);
+            }
+            cache
+                .files
+                .insert(format!("f{file}.py"), keys_to_cached_file(1, 2, &keys, &[]));
+        }
+        cache
+    }
+
+    #[test]
+    fn test_crafted_lengths_do_not_allocate() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("cache.bin");
+        let opts = options("_default.ftl");
+
+        // Each of these claims a container of gigabytes or more; decoding them without a limit
+        // aborts the process on the allocation.
+        for crafted in [
+            &[
+                0x08, 0x01, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+            ][..],
+            &[0x08, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00][..],
+            &[0x08, 0xfc, 0xff, 0xff, 0xff, 0x7f][..],
+        ] {
+            assert!(decode_cache(crafted).is_none(), "{crafted:x?}");
+            fs::write(&path, crafted).unwrap();
+            assert!(load_cache(&path, &opts, false).files.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_cache_with_trailing_bytes_is_not_a_cache() {
+        let config = bincode_next::config::standard();
+        let mut content = bincode_next::encode_to_vec(cache_with_keys(1, 1), config).unwrap();
+        assert!(decode_cache(&content).is_some());
+
+        content.push(0);
+        assert!(decode_cache(&content).is_none());
+        content.truncate(content.len() - 2);
+        assert!(decode_cache(&content).is_none());
+    }
+
+    #[test]
+    fn test_the_decode_limit_leaves_room_for_real_caches() {
+        let temp = TempDir::new().unwrap();
+        let opts = options("_default.ftl");
+
+        // Many files with few short keys, and few files with many: the shapes where memory
+        // is largest next to the encoded size.
+        for (files, keys_per_file) in [(0, 0), (1, 1), (20_000, 1), (3, 20_000), (300, 300)] {
+            let path = temp
+                .path()
+                .join(format!("cache-{files}-{keys_per_file}.bin"));
+            save_cache(&path, &cache_with_keys(files, keys_per_file));
+
+            let loaded = load_cache(&path, &opts, false);
+            assert_eq!(loaded.files.len(), files);
+            assert!(
+                loaded
+                    .files
+                    .values()
+                    .all(|file| file.keys.len() == keys_per_file)
+            );
+        }
+    }
+
+    #[test]
+    fn test_cache_is_not_used_through_a_linked_directory() {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let cache_dir = temp.path().join(DEFAULT_CACHE_DIR);
+        crate::ftl::ftl_path::link_dir(&outside, &cache_dir);
+        let path = cache_dir.join("cache.bin");
+
+        let problem = unusable_cache_path(&path).unwrap();
+        assert!(problem.contains("symbolic link"), "{problem}");
+
+        save_cache(&path, &cache_with_keys(1, 1));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        // A plain directory and a file that does not exist yet are fine.
+        let plain = temp.path().join("plain").join("cache.bin");
+        assert_eq!(unusable_cache_path(&plain), None);
+        save_cache(&plain, &cache_with_keys(1, 1));
+        assert_eq!(unusable_cache_path(&plain), None);
+        assert_eq!(unusable_cache_path(Path::new("cache.bin")), None);
+
+        // A directory where the file should be.
+        assert!(unusable_cache_path(temp.path()).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cache_is_not_read_or_written_through_a_symlinked_file() {
+        let temp = TempDir::new().unwrap();
+        let opts = options("_default.ftl");
+        let victim = temp.path().join("important.txt");
+        fs::write(&victim, "IMPORTANT DATA").unwrap();
+        let path = temp.path().join("cache.bin");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+        assert!(unusable_cache_path(&path).is_some());
+        save_cache(&path, &cache_with_keys(1, 1));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "IMPORTANT DATA");
+
+        // Clearing the cache removes the link and leaves its target.
+        assert!(load_cache(&path, &opts, true).files.is_empty());
+        assert!(fs::symlink_metadata(&path).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "IMPORTANT DATA");
+
+        // A device behind the link is never read; reading `/dev/zero` would not end.
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        assert!(load_cache(&path, &opts, false).files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gitignore_is_not_created_through_a_dangling_symlink() {
+        let temp = TempDir::new().unwrap();
+        let cache_dir = temp.path().join(DEFAULT_CACHE_DIR);
+        fs::create_dir_all(&cache_dir).unwrap();
+        let target = temp.path().join("created-elsewhere");
+        std::os::unix::fs::symlink(&target, cache_dir.join(".gitignore")).unwrap();
+
+        save_cache(&cache_dir.join("cache.bin"), &cache_with_keys(1, 1));
+
+        assert!(!target.exists());
+        assert!(cache_dir.join("cache.bin").is_file());
+    }
+
+    #[test]
+    fn test_default_cache_dir_gets_a_gitignore_once() {
+        let temp = TempDir::new().unwrap();
+        let cache_dir = temp.path().join(DEFAULT_CACHE_DIR);
+        let path = cache_dir.join("cache.bin");
+
+        save_cache(&path, &cache_with_keys(1, 1));
+        let gitignore = cache_dir.join(".gitignore");
+        assert_eq!(
+            fs::read_to_string(&gitignore).unwrap(),
+            "# Created by ftl-extract.\n*\n"
+        );
+
+        // An existing file is the user's and stays.
+        fs::write(&gitignore, "mine\n").unwrap();
+        save_cache(&path, &cache_with_keys(2, 1));
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
     }
 
     #[test]

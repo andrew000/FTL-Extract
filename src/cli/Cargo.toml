@@ -17,6 +17,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 check.workspace = true
 clap.workspace = true
+common.workspace = true
 env_logger.workspace = true
 extractor.workspace = true
 log.workspace = true

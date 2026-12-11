@@ -178,6 +178,15 @@ pub(super) enum CacheUpdate {
     Remove(String),
 }
 
+impl CacheUpdate {
+    /// The [`file_cache_key`] of the file the update is for.
+    pub(super) fn path(&self) -> &str {
+        match self {
+            Self::Upsert(path, _) | Self::Remove(path) => path,
+        }
+    }
+}
+
 fn sorted_values(values: &FastHashSet<String>) -> Vec<String> {
     let mut values = values.iter().cloned().collect::<Vec<_>>();
     values.sort_unstable();

@@ -6,7 +6,10 @@ use crate::ftl::diagnostics::{
     CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic,
     ExtractionDiagnosticKind, KeyPattern, dedup_patterns,
 };
-use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, KeySite, merge_key_occurrence};
+use crate::ftl::matcher::{
+    FluentEntry, FluentKey, I18nMatcher, KeySite, absorbed_by, merge_key_across_files,
+    other_form_conflicts, remember_form,
+};
 use crate::ftl::python_source::{PythonModule, PythonParseError};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::Result;
@@ -524,21 +527,84 @@ fn extract_from_file(
     )
 }
 
-fn merge_fluent_key(
-    target: &mut FastHashMap<String, FluentKey>,
-    diagnostics: &mut Vec<ExtractionDiagnostic>,
-    key: String,
-    val: FluentKey,
-) {
-    match target.entry(key) {
-        Entry::Occupied(mut entry) => {
-            if let Some(conflict) = merge_key_occurrence(entry.get_mut(), val) {
-                diagnostics.push(conflict);
+/// The keys of several files merged into one map, in any order and any grouping: the result of
+/// [`KeyMerge::finish`] depends only on which files were added, not on the order they were added
+/// in or on how they were split between [`KeyMerge::merge`]d parts. Each file adds its keys as
+/// its own walk merged them, conflicts within it included.
+#[derive(Default)]
+pub(crate) struct KeyMerge {
+    keys: FastHashMap<String, FluentKey>,
+    /// Per key, its calls in forms other than the kept call's, one per form; see
+    /// [`merge_key_across_files`]. Empty while every key is called in one form.
+    other_forms: FastHashMap<String, Vec<FluentKey>>,
+}
+
+impl KeyMerge {
+    /// Adds the keys of one file.
+    pub(crate) fn add_file(&mut self, keys: FastHashMap<String, FluentKey>) {
+        // The first file hands its map over as it is, so its keys are not hashed and inserted
+        // a second time.
+        if self.keys.is_empty() {
+            self.keys = keys;
+            return;
+        }
+        self.keys.reserve(keys.len());
+        for (key, fluent_key) in keys {
+            self.add_key(key, fluent_key);
+        }
+    }
+
+    fn add_key(&mut self, key: String, fluent_key: FluentKey) {
+        match self.keys.entry(key) {
+            Entry::Occupied(mut kept) => {
+                if let Some(form) = merge_key_across_files(kept.get_mut(), fluent_key) {
+                    let forms = self.other_forms.entry(kept.key().clone()).or_default();
+                    remember_form(forms, form);
+                    // A call kept just now may absorb forms remembered before it.
+                    forms.retain(|known| !absorbed_by(kept.get(), known));
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(fluent_key);
             }
         }
-        Entry::Vacant(entry) => {
-            entry.insert(val);
+    }
+
+    /// Merges two parts of a scan.
+    pub(crate) fn merge(self, other: KeyMerge) -> KeyMerge {
+        // The smaller map is merged into the larger one.
+        let (mut target, source) = if self.keys.len() >= other.keys.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for (key, fluent_key) in source.keys {
+            target.add_key(key, fluent_key);
         }
+        for (key, forms) in source.other_forms {
+            for form in forms {
+                target.add_key(key.clone(), form);
+            }
+        }
+        target
+    }
+
+    /// The merged keys; the conflicts between files are added to `diagnostics`, one per form of
+    /// a key that conflicts with its kept call (see [`other_form_conflicts`]).
+    pub(crate) fn finish(
+        self,
+        diagnostics: &mut Vec<ExtractionDiagnostic>,
+    ) -> FastHashMap<String, FluentKey> {
+        for (key, forms) in self.other_forms {
+            other_form_conflicts(&self.keys[&key], forms, diagnostics);
+        }
+        self.keys
+    }
+
+    /// How many calls are remembered as other forms of their keys, for the tests.
+    #[cfg(test)]
+    pub(crate) fn other_forms_len(&self) -> usize {
+        self.other_forms.values().map(Vec::len).sum()
     }
 }
 
@@ -635,8 +701,14 @@ pub(super) fn open_extraction_cache(
 }
 
 /// Applies the per-file updates of a scan; returns whether the cache changed.
-pub(super) fn apply_cache_updates(cache: &mut CacheFile, updates: Vec<CacheUpdate>) -> bool {
+///
+/// The updates are applied in path order. Where an entry lands in a hash map, and so the bytes of
+/// the saved cache, depends on the order the entries were inserted and removed in; in path order
+/// the same updates leave the same cache file whatever order the scan returned them in.
+pub(super) fn apply_cache_updates(cache: &mut CacheFile, mut updates: Vec<CacheUpdate>) -> bool {
     let changed = !updates.is_empty();
+    // One update per file, so the paths are distinct.
+    updates.sort_unstable_by(|a, b| a.path().cmp(b.path()));
     for update in updates {
         match update {
             CacheUpdate::Upsert(path, cached_file) => {
@@ -713,24 +785,29 @@ pub(crate) fn extract_fluent_keys_recording_sites(
 }
 
 /// Parses every file with `parse` and merges what it found, as `extract` does; returns the
-/// merged extraction and the extra results `parse` returned, in no particular order.
+/// merged extraction and the extra results `parse` returned. These come in the order of
+/// `py_files`: rayon folds neighbouring files and reduces neighbouring parts, and the reduce
+/// below appends the right part to the left one. The cache does not rely on it:
+/// [`apply_cache_updates`] sorts the updates first.
 fn scan_py_files<T: Send>(
     py_files: &[PyFile],
     parse: impl Fn(&PyFile) -> (ParsedFile, Option<T>) + Sync,
 ) -> (CodeExtraction, Vec<T>) {
     let py_files_with_keys = AtomicUsize::new(0);
 
-    // Parallel Map-Reduce
-    let (fluent_keys, mut patterns, mut diagnostics, extras): (
-        FastHashMap<String, FluentKey>,
+    // Parallel Map-Reduce. How rayon splits the files differs from run to run; every part of
+    // the result is independent of it: `KeyMerge` merges keys in any order, and the patterns and
+    // diagnostics are sorted below.
+    let (key_merge, mut patterns, mut diagnostics, extras): (
+        KeyMerge,
         Vec<KeyPattern>,
         Vec<ExtractionDiagnostic>,
         Vec<T>,
     ) = py_files
         .par_iter()
         .fold(
-            || (FastHashMap::default(), Vec::new(), Vec::new(), Vec::new()),
-            |(mut acc, mut patterns, mut diagnostics, mut extras), file| {
+            || (KeyMerge::default(), Vec::new(), Vec::new(), Vec::new()),
+            |(mut key_merge, mut patterns, mut diagnostics, mut extras), file| {
                 let ((keys, mut file_patterns, mut file_diagnostics), extra) = parse(file);
 
                 if !keys.is_empty() || !file_patterns.is_empty() {
@@ -742,56 +819,26 @@ fn scan_py_files<T: Send>(
                 if let Some(extra) = extra {
                     extras.push(extra);
                 }
+                key_merge.add_file(keys);
 
-                // The first file with keys on this thread hands its map over as it is, so its
-                // keys are not hashed and inserted a second time.
-                if acc.is_empty() {
-                    acc = keys;
-                } else {
-                    acc.reserve(keys.len());
-                    for (key, fluent_key) in keys {
-                        merge_fluent_key(&mut acc, &mut diagnostics, key, fluent_key);
-                    }
-                }
-
-                (acc, patterns, diagnostics, extras)
+                (key_merge, patterns, diagnostics, extras)
             },
         )
         .reduce(
-            || (FastHashMap::default(), Vec::new(), Vec::new(), Vec::new()),
-            |a, b| {
-                // Merge the smaller map into the larger one for efficiency.
-                let (
-                    (mut target, mut target_patterns, mut target_diagnostics, mut target_extras),
-                    (source, source_patterns, source_diagnostics, source_extras),
-                ) = if a.0.len() > b.0.len() {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-
-                for (key, fluent_key) in source {
-                    merge_fluent_key(&mut target, &mut target_diagnostics, key, fluent_key);
-                }
-                target_patterns.extend(source_patterns);
-                target_diagnostics.extend(source_diagnostics);
-                target_extras.extend(source_extras);
-
-                (target, target_patterns, target_diagnostics, target_extras)
+            || (KeyMerge::default(), Vec::new(), Vec::new(), Vec::new()),
+            |(a_keys, mut a_patterns, mut a_diagnostics, mut a_extras),
+             (b_keys, b_patterns, b_diagnostics, b_extras)| {
+                a_patterns.extend(b_patterns);
+                a_diagnostics.extend(b_diagnostics);
+                a_extras.extend(b_extras);
+                (a_keys.merge(b_keys), a_patterns, a_diagnostics, a_extras)
             },
         );
 
+    // The conflicts between files are built once every file is merged, from all the calls.
+    let fluent_keys = key_merge.finish(&mut diagnostics);
     dedup_patterns(&mut patterns);
-
-    // Every field takes part, so the order (and the full `Extraction aborted` text) is the
-    // same on every run once the messages themselves are deterministic.
-    diagnostics.sort_by(|a, b| {
-        a.key
-            .cmp(&b.key)
-            .then_with(|| a.message.cmp(&b.message))
-            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-            .then_with(|| a.locations.cmp(&b.locations))
-    });
+    sort_diagnostics(&mut diagnostics);
 
     (
         CodeExtraction {
@@ -803,6 +850,18 @@ fn scan_py_files<T: Send>(
         },
         extras,
     )
+}
+
+/// Every field takes part, so the order (and the full `Extraction aborted` text) is the same on
+/// every run once the messages themselves are deterministic.
+fn sort_diagnostics(diagnostics: &mut [ExtractionDiagnostic]) {
+    diagnostics.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+            .then_with(|| a.locations.cmp(&b.locations))
+    });
 }
 
 pub fn kwargs_from_key(fluent_key: &FluentKey) -> Vec<String> {
@@ -927,7 +986,7 @@ pub(crate) fn sort_fluent_keys_by_path(
 mod tests {
     use super::{ParseOptions, extract_fluent_keys};
     use crate::ftl::consts;
-    use crate::ftl::diagnostics::ExtractionDiagnosticKind;
+    use crate::ftl::diagnostics::{ExtractionDiagnostic, ExtractionDiagnosticKind};
     use crate::ftl::matcher::{FluentEntry, FluentKey};
     use crate::ftl::utils::{FastHashMap, FastHashSet};
     use pretty_assertions::assert_eq;
@@ -2374,6 +2433,567 @@ def handler(i18n, rows, maps):
                 extracted.keys[0].kwargs_unknown.as_ref().unwrap().path,
                 code_dir.join("b.py")
             );
+        }
+    }
+
+    /// The keys of `source`, a file at `path`, as its walk merges them, with the conflicts within
+    /// it.
+    fn file_keys(
+        path: &str,
+        source: &str,
+    ) -> (FastHashMap<String, FluentKey>, Vec<ExtractionDiagnostic>) {
+        use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
+        let module = crate::ftl::python_source::PythonModule::parse(source).unwrap();
+        let mut matcher = crate::ftl::matcher::I18nMatcher::new(
+            PathBuf::from(path),
+            source,
+            DEFAULT_FTL.clone(),
+            &I18N_ONLY,
+            &EMPTY,
+            &EMPTY,
+            &EMPTY,
+        );
+        matcher.visit_body(module.suite());
+        module.walked(matcher.nesting);
+        (matcher.fluent_keys, matcher.diagnostics)
+    }
+
+    /// What a merge leaves of the keys: everything `extract`, `check`, `stub` and `rename` read
+    /// of each, sorted.
+    fn keys_summary(keys: &FastHashMap<String, FluentKey>) -> Vec<String> {
+        let mut summary = keys.values().map(entry_summary).collect::<Vec<_>>();
+        summary.sort();
+        summary
+    }
+
+    /// Merges the keys of `files` the way `scan_py_files` does, with the split rayon would
+    /// choose made explicit: the files are added in `order`, cut into parts before each index
+    /// of `cuts`, and the parts merged two at a time, picked by `random`, until one is left.
+    /// Returns the keys, the conflicts between files and how many calls the merge remembered as
+    /// other forms of their keys.
+    fn merge_split(
+        files: &[FastHashMap<String, FluentKey>],
+        order: &[usize],
+        cuts: &[usize],
+        random: &mut Random,
+    ) -> (Vec<String>, Vec<ExtractionDiagnostic>, usize) {
+        let mut parts = Vec::new();
+        let mut part = super::KeyMerge::default();
+        for (position, &file) in order.iter().enumerate() {
+            if cuts.contains(&position) {
+                parts.push(std::mem::take(&mut part));
+            }
+            part.add_file(files[file].clone());
+        }
+        parts.push(part);
+        while parts.len() > 1 {
+            let a = parts.swap_remove(random.below(parts.len()));
+            let b = parts.swap_remove(random.below(parts.len()));
+            parts.push(a.merge(b));
+        }
+        let merged = parts.pop().unwrap();
+        let other_forms = merged.other_forms_len();
+        let mut diagnostics = Vec::new();
+        let keys = merged.finish(&mut diagnostics);
+        super::sort_diagnostics(&mut diagnostics);
+        (keys_summary(&keys), diagnostics, other_forms)
+    }
+
+    /// The merge of `files` by its definition, from all the calls at once: the kept call of a
+    /// key is the first call without `**kwargs` by path and position, or the first call when
+    /// every call has `**`; one conflict per other `_path`, with the call of that path that
+    /// would be kept, and, between calls without `**` with the kept `_path`, one per other set
+    /// of keyword arguments, with its first call.
+    fn merge_by_definition(
+        files: &[FastHashMap<String, FluentKey>],
+    ) -> (Vec<String>, Vec<ExtractionDiagnostic>) {
+        use crate::ftl::matcher::path_conflict_message;
+        use crate::ftl::matcher::{conflict_diagnostic, kwargs_conflict_message};
+        use std::collections::BTreeMap;
+
+        let star = |key: &FluentKey| {
+            key.kwargs_unknown.is_some() && key.kwargs_unknown == key.source_location
+        };
+        let rank = |key: &FluentKey| (star(key), key.source_location.clone());
+        let mut calls: BTreeMap<&str, Vec<&FluentKey>> = BTreeMap::new();
+        for file in files {
+            for (key, call) in file {
+                calls.entry(key.as_str()).or_default().push(call);
+            }
+        }
+
+        let mut keys = FastHashMap::default();
+        let mut diagnostics = Vec::new();
+        for (key, calls) in calls {
+            let first = calls
+                .iter()
+                .copied()
+                .min_by_key(|&call| rank(call))
+                .unwrap();
+            let first_star = star(first);
+            let mut kept = first.clone();
+            kept.kwargs_unknown = calls
+                .iter()
+                .filter_map(|call| call.kwargs_unknown.clone())
+                .min();
+
+            let mut per_path: BTreeMap<PathBuf, &FluentKey> = BTreeMap::new();
+            let mut per_kwargs: BTreeMap<Vec<String>, &FluentKey> = BTreeMap::new();
+            for &call in &calls {
+                if call.path != first.path {
+                    let known = per_path.entry(call.path.as_ref().clone()).or_insert(call);
+                    if rank(call) < rank(known) {
+                        *known = call;
+                    }
+                } else if !first_star && !star(call) && call.entry != first.entry {
+                    let known = per_kwargs
+                        .entry(super::kwargs_from_key(call))
+                        .or_insert(call);
+                    if call.source_location < known.source_location {
+                        *known = call;
+                    }
+                }
+            }
+            for other in per_path.into_values() {
+                diagnostics.push(conflict_diagnostic(
+                    ExtractionDiagnosticKind::KeyPathConflict,
+                    &kept,
+                    other,
+                    path_conflict_message,
+                ));
+            }
+            for other in per_kwargs.into_values() {
+                diagnostics.push(conflict_diagnostic(
+                    ExtractionDiagnosticKind::KeyMessageConflict,
+                    &kept,
+                    other,
+                    kwargs_conflict_message,
+                ));
+            }
+            keys.insert(key.to_string(), kept);
+        }
+        super::sort_diagnostics(&mut diagnostics);
+        (keys_summary(&keys), diagnostics)
+    }
+
+    /// A random permutation of `0..len`.
+    fn shuffled(len: usize, random: &mut Random) -> Vec<usize> {
+        let mut order = (0..len).collect::<Vec<_>>();
+        for index in (1..len).rev() {
+            order.swap(index, random.below(index + 1));
+        }
+        order
+    }
+
+    /// Merging the same files in any order and any split gives the same keys, kept calls and
+    /// conflicts, the ones the definition gives; the merge remembers other forms only when there
+    /// is a conflict between files.
+    #[test]
+    fn test_merging_files_in_any_order_and_split_gives_the_same_result() {
+        let forms = [
+            "",
+            ", a=1",
+            ", b=1",
+            ", b=1, a=1",
+            ", **data",
+            ", a=1, **data",
+            ", _path=\"p.ftl\"",
+            ", _path=\"p.ftl\", a=1",
+            ", _path=\"p.ftl\", **data",
+            ", _path=\"q.ftl\"",
+        ];
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut with_conflicts, mut without_conflicts, mut with_conflicts_in_a_file) = (0, 0, 0);
+        for _ in 0..400 {
+            // A few forms per project, so calls in the same form are common too.
+            let palette = (0..2 + random.below(3))
+                .map(|_| forms[random.below(forms.len())])
+                .collect::<Vec<_>>();
+            let mut files = Vec::new();
+            for index in 0..1 + random.below(8) {
+                let mut source = String::new();
+                for _ in 0..1 + random.below(3) {
+                    let key = ["k0", "k1"][random.below(2)];
+                    let form = palette[random.below(palette.len())];
+                    source.push_str(&format!("i18n.get(\"{key}\"{form})\n"));
+                }
+                let (keys, diagnostics) = file_keys(&format!("m{index:02}.py"), &source);
+                with_conflicts_in_a_file += usize::from(!diagnostics.is_empty());
+                files.push(keys);
+            }
+
+            let expected = merge_by_definition(&files);
+            if expected.1.is_empty() {
+                without_conflicts += 1;
+            } else {
+                with_conflicts += 1;
+            }
+            for _ in 0..6 {
+                let order = shuffled(files.len(), &mut random);
+                let cuts = (0..files.len())
+                    .filter(|_| random.below(2) == 0)
+                    .collect::<Vec<_>>();
+                let (keys, diagnostics, other_forms) =
+                    merge_split(&files, &order, &cuts, &mut random);
+                assert_eq!(
+                    (&keys, &diagnostics),
+                    (&expected.0, &expected.1),
+                    "{order:?} {cuts:?}"
+                );
+                assert_eq!(other_forms == 0, diagnostics.is_empty(), "{other_forms}");
+            }
+        }
+        // The projects are neither all with nor all without conflicts.
+        assert!(with_conflicts > 100, "{with_conflicts}");
+        assert!(without_conflicts > 50, "{without_conflicts}");
+        assert!(with_conflicts_in_a_file > 50, "{with_conflicts_in_a_file}");
+    }
+
+    /// The projects of the report: each conflicting form is named once, with its first call,
+    /// next to the kept call, whatever the split. Before, each merge of two parts compared only
+    /// the calls the parts kept, so the lines and the calls they named followed the split.
+    #[test]
+    fn test_conflicts_between_files_are_one_per_form_whatever_the_split() {
+        let files = (0..12)
+            .map(|index| {
+                file_keys(
+                    &format!("f{index:02}.py"),
+                    &format!("i18n.get(\"k\", a{}=1)\n", index % 3),
+                )
+                .0
+            })
+            .collect::<Vec<_>>();
+        let expected = [
+            "[key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a1 (f00.py:1:1, f01.py:1:1)",
+            "[key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a2 (f00.py:1:1, f02.py:1:1)",
+        ];
+
+        let mut random = Random(7);
+        let splits: [(Vec<usize>, Vec<usize>); 5] = [
+            ((0..12).collect(), vec![]),
+            ((0..12).rev().collect(), vec![]),
+            ((0..12).collect(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ((0..12).collect(), vec![3, 6, 9]),
+            ((0..12).rev().collect(), vec![2, 5, 8, 11]),
+        ];
+        for (order, cuts) in splits {
+            let (keys, diagnostics, other_forms) = merge_split(&files, &order, &cuts, &mut random);
+            let rendered = diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(rendered, expected, "{order:?} {cuts:?}");
+            assert_eq!(keys.len(), 1);
+            assert!(keys[0].starts_with("k _default.ftl [\"a0\"]"), "{keys:?}");
+            // One call each of `a1` and `a2`.
+            assert_eq!(other_forms, 2);
+        }
+    }
+
+    /// The order the calls come in changes nothing when a call is absorbed by the kept call
+    /// before a call of another form arrives, or when the kept call is later replaced by an
+    /// earlier call of another form.
+    #[test]
+    fn test_calls_absorbed_by_the_kept_call_still_count_once_it_is_replaced() {
+        let cases: [(&[&str], &[&str]); 3] = [
+            // A `**` call with `_path="p.ftl"` arrives while a call without `**` of that path is
+            // kept; the call of `q.ftl` before them is then kept. The conflict names the call
+            // of `p.ftl` that would be kept: the one without `**`.
+            (
+                &[
+                    "i18n.get(\"k\", _path=\"q.ftl\")\n",
+                    "i18n.get(\"k\", _path=\"p.ftl\", **data)\n",
+                    "i18n.get(\"k\", _path=\"p.ftl\")\n",
+                ],
+                &[
+                    "[key-path-conflict] Fluent key k has different paths: q.ftl and p.ftl (m0.py:1:1, m2.py:1:1)",
+                ],
+            ),
+            // `a=1` is kept and absorbs a later `a=1`; then an earlier `b=1` is kept, and the
+            // first `a=1` is named.
+            (
+                &[
+                    "i18n.get(\"k\", b=1)\n",
+                    "i18n.get(\"k\", a=1)\n",
+                    "i18n.get(\"k\", a=1)\n",
+                ],
+                &[
+                    "[key-message-conflict] Fluent key k is used with different keyword arguments: b and a (m0.py:1:1, m1.py:1:1)",
+                ],
+            ),
+            // A file with a conflict of its own gives the merge its kept call only: the other
+            // form of that file is reported within the file, and once more next to the call of
+            // that form in another file.
+            (
+                &[
+                    "i18n.get(\"k\", a=1)\ni18n.get(\"k\", b=1)\n",
+                    "i18n.get(\"k\", b=1)\n",
+                ],
+                &[
+                    "[key-message-conflict] Fluent key k is used with different keyword arguments: a and b (m0.py:1:1, m1.py:1:1)",
+                ],
+            ),
+        ];
+
+        let mut random = Random(11);
+        for (sources, expected) in cases {
+            let files = sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| file_keys(&format!("m{index}.py"), source).0)
+                .collect::<Vec<_>>();
+            for _ in 0..20 {
+                let order = shuffled(files.len(), &mut random);
+                let cuts = (0..files.len())
+                    .filter(|_| random.below(2) == 0)
+                    .collect::<Vec<_>>();
+                let (_, diagnostics, _) = merge_split(&files, &order, &cuts, &mut random);
+                let rendered = diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                assert_eq!(rendered, expected, "{sources:?} {order:?} {cuts:?}");
+            }
+        }
+
+        // The conflict within the file is reported by the file itself, as before.
+        let (_, diagnostics) = file_keys("m0.py", "i18n.get(\"k\", a=1)\ni18n.get(\"k\", b=1)\n");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "[key-message-conflict] Fluent key k is used with different keyword arguments: a and b (m0.py:1:1, m0.py:2:1)"
+            ]
+        );
+    }
+
+    /// A project that calls a key with and without `**kwargs`, with the same `_path`, in many
+    /// files has no conflict, and the merge remembers no other form for it.
+    #[test]
+    fn test_a_project_without_conflicts_remembers_no_other_form() {
+        let sources = [
+            "i18n.get(\"k\", a=1, b=2)\ni18n.get(\"x\", _path=\"p.ftl\")\n",
+            "i18n.get(\"k\", **data)\ni18n.get(\"x\", _path=\"p.ftl\", **data)\n",
+            "i18n.get(\"k\", b=2, a=1)\ni18n.get(\"x\", _path=\"./p.ftl\")\n",
+            "i18n.get(\"k\", a=1, **data)\n",
+            "i18n.get(\"k\", b=2, a=1)\ni18n.get(\"x\", _path=\"p.ftl\")\n",
+        ];
+        let files = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| file_keys(&format!("m{index}.py"), source).0)
+            .collect::<Vec<_>>();
+
+        let expected = merge_by_definition(&files);
+        assert!(expected.1.is_empty(), "{:?}", expected.1);
+        let mut random = Random(3);
+        for _ in 0..30 {
+            let order = shuffled(files.len(), &mut random);
+            let cuts = (0..files.len())
+                .filter(|_| random.below(2) == 0)
+                .collect::<Vec<_>>();
+            let (keys, diagnostics, other_forms) = merge_split(&files, &order, &cuts, &mut random);
+            assert_eq!(other_forms, 0, "{order:?} {cuts:?}");
+            assert_eq!((keys, diagnostics), expected, "{order:?} {cuts:?}");
+        }
+    }
+
+    /// A run with the cache, cold and then warm, gives the keys and conflicts of a run without
+    /// it: the files with a conflict of their own are read again, the others come from the
+    /// cache, and the conflicts between files are built from both.
+    #[test]
+    fn test_conflicts_between_files_are_the_same_with_a_warm_cache() {
+        let temp = TempDir::new().unwrap();
+        let code_dir = temp.path().join("py");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        for index in 0..12 {
+            std::fs::write(
+                code_dir.join(format!("f{index:02}.py")),
+                format!("i18n.get(\"k\", a{}=1)\n", index % 3),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            code_dir.join("g.py"),
+            "i18n.get(\"k\", b=1)\ni18n.get(\"k\", a0=1)\ni18n.get(\"x\", _path=\"p.ftl\")\n",
+        )
+        .unwrap();
+        std::fs::write(code_dir.join("h.py"), "i18n.get(\"x\", _path=\"q.ftl\")\n").unwrap();
+        let cache_dir = temp.path().join("cache");
+
+        let run = |use_cache: bool| {
+            let extraction = extract_fluent_keys(
+                &code_dir,
+                I18N_ONLY.clone(),
+                EMPTY.clone(),
+                &EMPTY,
+                EMPTY.clone(),
+                EMPTY.clone(),
+                &DEFAULT_FTL,
+                use_cache,
+                Some(&cache_dir),
+                false,
+            )
+            .unwrap();
+            (keys_summary(&extraction.keys), extraction.diagnostics)
+        };
+
+        let without_cache = run(false);
+        let rendered = without_cache
+            .1
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "Fluent key k is used with different keyword arguments: a0 and a1",
+                "Fluent key k is used with different keyword arguments: a0 and a2",
+                "Fluent key k is used with different keyword arguments: a0 and b",
+                "Fluent key k is used with different keyword arguments: b and a0",
+                "Fluent key x has different paths: p.ftl and q.ftl",
+            ]
+        );
+        assert_eq!(run(true), without_cache, "cold cache");
+        assert_eq!(run(true), without_cache, "warm cache");
+    }
+
+    /// The cache updates of the files under `root`, read against `cache`, in the order of the
+    /// files.
+    fn cache_updates(root: &Path, cache: &super::CacheFile) -> Vec<super::CacheUpdate> {
+        super::find_py_files(root, &empty_exclude_matcher(root))
+            .iter()
+            .filter_map(|file| super::extract_from_file(file, i18n_options(), Some(cache)).3)
+            .collect()
+    }
+
+    /// The updates in the order a scan split as `merge_split` describes returns them: the files
+    /// added in `order`, cut into parts before each index of `cuts`, and the parts joined two at a
+    /// time, picked by `random`.
+    fn split_order(
+        mut updates: Vec<super::CacheUpdate>,
+        order: &[usize],
+        cuts: &[usize],
+        random: &mut Random,
+    ) -> Vec<super::CacheUpdate> {
+        let mut slots = updates.drain(..).map(Some).collect::<Vec<_>>();
+        let mut parts = vec![Vec::new()];
+        for (position, &file) in order.iter().enumerate() {
+            if cuts.contains(&position) {
+                parts.push(Vec::new());
+            }
+            parts.last_mut().unwrap().push(slots[file].take().unwrap());
+        }
+        while parts.len() > 1 {
+            let mut a = parts.swap_remove(random.below(parts.len()));
+            let b = parts.swap_remove(random.below(parts.len()));
+            a.extend(b);
+            parts.push(a);
+        }
+        parts.pop().unwrap()
+    }
+
+    /// The bytes of the cache file at `path` once `updates` are applied to what it holds.
+    fn cache_bytes_after(
+        path: &Path,
+        prior: Option<&[u8]>,
+        updates: Vec<super::CacheUpdate>,
+    ) -> Vec<u8> {
+        match prior {
+            Some(bytes) => std::fs::write(path, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let options =
+            super::cache_options(&I18N_ONLY, &EMPTY, &EMPTY, &EMPTY, &EMPTY, &DEFAULT_FTL);
+        let mut cache = super::load_cache(path, &options, false);
+        super::apply_cache_updates(&mut cache, updates);
+        super::save_cache(path, &cache);
+        std::fs::read(path).unwrap()
+    }
+
+    /// The cache file comes out the same byte for byte whatever order and split the scan returns
+    /// the updates in: written from scratch, and updated with changed, new and broken files,
+    /// whose entries are replaced, added and removed.
+    #[test]
+    fn test_cache_file_is_the_same_whatever_order_and_split_the_updates_come_in() {
+        let temp = TempDir::new().unwrap();
+        let code_dir = temp.path().join("py");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        // Enough files that the order of insertion moves entries in the map.
+        let count = 300;
+        for index in 0..count {
+            std::fs::write(
+                code_dir.join(format!("f{index:03}.py")),
+                format!("i18n.get(\"k{index}\", a=1)\n"),
+            )
+            .unwrap();
+        }
+        let cache_path = temp.path().join("cache.bin");
+        let options =
+            super::cache_options(&I18N_ONLY, &EMPTY, &EMPTY, &EMPTY, &EMPTY, &DEFAULT_FTL);
+        let empty = super::load_cache(&temp.path().join("none.bin"), &options, false);
+        let mut random = Random(0x5851_f42d_4c95_7f2d);
+
+        // Written from scratch.
+        let in_file_order = cache_bytes_after(&cache_path, None, cache_updates(&code_dir, &empty));
+        for _ in 0..8 {
+            let order = shuffled(count, &mut random);
+            let cuts = (0..count)
+                .filter(|_| random.below(16) == 0)
+                .collect::<Vec<_>>();
+            let updates = split_order(cache_updates(&code_dir, &empty), &order, &cuts, &mut random);
+            let bytes = cache_bytes_after(&cache_path, None, updates);
+            assert!(bytes == in_file_order, "{order:?} {cuts:?}");
+        }
+
+        // Updated: every third file changes, every seventh stops parsing and loses its entry,
+        // and new files are added.
+        let prior = in_file_order;
+        std::fs::write(&cache_path, &prior).unwrap();
+        let loaded = super::load_cache(&cache_path, &options, false);
+        for index in (0..count).step_by(3) {
+            std::fs::write(
+                code_dir.join(format!("f{index:03}.py")),
+                format!("i18n.get(\"k{index}\", b=1, c=2)\n"),
+            )
+            .unwrap();
+        }
+        for index in (1..count).step_by(7) {
+            std::fs::write(code_dir.join(format!("f{index:03}.py")), "i18n.get(\n").unwrap();
+        }
+        for index in count..count + 100 {
+            std::fs::write(
+                code_dir.join(format!("f{index:03}.py")),
+                format!("i18n.get(\"k{index}\")\n"),
+            )
+            .unwrap();
+        }
+        let updates = cache_updates(&code_dir, &loaded);
+        let removals = updates
+            .iter()
+            .filter(|update| matches!(update, super::CacheUpdate::Remove(_)))
+            .count();
+        assert!(removals > 30, "{removals}");
+        let total = updates.len();
+        let updated = cache_bytes_after(&cache_path, Some(&prior), updates);
+        assert!(updated != prior);
+        for _ in 0..8 {
+            let order = shuffled(total, &mut random);
+            let cuts = (0..total)
+                .filter(|_| random.below(16) == 0)
+                .collect::<Vec<_>>();
+            let updates = split_order(
+                cache_updates(&code_dir, &loaded),
+                &order,
+                &cuts,
+                &mut random,
+            );
+            let bytes = cache_bytes_after(&cache_path, Some(&prior), updates);
+            assert!(bytes == updated, "{order:?} {cuts:?}");
         }
     }
 

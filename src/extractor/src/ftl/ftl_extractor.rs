@@ -271,8 +271,14 @@ enum LocaleRecord {
 }
 
 /// Applies the locale records of a run; returns whether the cache changed.
+///
+/// In the order of the locale keys, as [`apply_cache_updates`] applies the file updates in path
+/// order: the saved cache then does not depend on the order the locales were given in.
 fn apply_locale_records(cache: &mut CacheFile, records: &[(String, LocaleRecord)]) -> bool {
     let mut changed = false;
+    let mut records = records.iter().collect::<Vec<_>>();
+    // One record per locale, so the keys are distinct.
+    records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (locale_key, record) in records {
         match record {
             LocaleRecord::Keep => {}
@@ -1077,6 +1083,78 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The locale records of the cache come out the same byte for byte whatever order the locales
+    /// were processed in: recorded into an empty cache, and into one where some records are
+    /// replaced and some removed.
+    #[test]
+    fn test_cache_file_is_the_same_whatever_order_the_locale_records_come_in() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("cache.bin");
+        let options = crate::ftl::cache::cache_options(
+            &FastHashSet::default(),
+            &FastHashSet::default(),
+            &FastHashSet::default(),
+            &FastHashSet::default(),
+            &FastHashSet::default(),
+            Path::new(DEFAULT_FTL_FILENAME),
+        );
+        let record = |index: usize, inputs: u128| {
+            (
+                format!("locales/l{index:03}"),
+                LocaleRecord::Record(CachedLocale {
+                    inputs,
+                    files: vec![CachedFtlFile {
+                        path: "_default.ftl".to_string(),
+                        size: index as u64,
+                        modified_ns: 1,
+                    }],
+                    stored_keys_count: index,
+                }),
+            )
+        };
+        // The bytes once `records` are applied, in this order, to the cache `prior` holds.
+        let bytes_after = |prior: Option<&[u8]>, records: &[(String, LocaleRecord)]| {
+            match prior {
+                Some(bytes) => fs::write(&path, bytes).unwrap(),
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            let mut cache = crate::ftl::cache::load_cache(&path, &options, false);
+            apply_locale_records(&mut cache, records);
+            save_cache(&path, &cache);
+            fs::read(&path).unwrap()
+        };
+        // Reversed and interleaved: the first half backwards, then the second half.
+        let reordered = |records: Vec<(String, LocaleRecord)>| {
+            let mut records = records;
+            records.reverse();
+            let half = records.len() / 2;
+            records.rotate_left(half);
+            records
+        };
+
+        // Enough locales that the order of insertion moves entries in the map.
+        let count = 300;
+        let fresh = || (0..count).map(|index| record(index, 1)).collect::<Vec<_>>();
+        let in_order = bytes_after(None, &fresh());
+        assert!(bytes_after(None, &reordered(fresh())) == in_order);
+
+        // Every third record changes, every seventh locale is removed, others are kept.
+        let changes = || {
+            (0..count + 50)
+                .map(|index| match index {
+                    _ if index % 7 == 1 => (format!("locales/l{index:03}"), LocaleRecord::Remove),
+                    _ if index % 3 == 0 || index >= count => record(index, 2),
+                    _ => (format!("locales/l{index:03}"), LocaleRecord::Keep),
+                })
+                .collect::<Vec<_>>()
+        };
+        let updated = bytes_after(Some(&in_order), &changes());
+        assert!(updated != in_order);
+        assert!(bytes_after(Some(&in_order), &reordered(changes())) == updated);
+    }
 
     fn config(code_path: PathBuf, locales_path: PathBuf) -> ExtractConfig {
         ExtractConfig {

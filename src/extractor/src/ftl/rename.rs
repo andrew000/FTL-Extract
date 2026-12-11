@@ -1271,6 +1271,45 @@ mod tests {
         }
     }
 
+    /// The conflicts that stop a rename are those of `extract`: one per form of a key that
+    /// conflicts with its kept call, named with its first call.
+    #[test]
+    fn test_rename_reports_each_conflicting_form_of_a_key_once() {
+        let sources = (0..12)
+            .map(|index| {
+                (
+                    format!("code/f{index:02}.py"),
+                    format!("i18n.get(\"old\")\ni18n.get(\"k\", a{}=1)\n", index % 3),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut files = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>();
+        files.push(("locales/en/_default.ftl", "old = Old\n"));
+        let temp = project(&files);
+        let before = tree(&temp);
+        let call = |file: &str| format!("{}:2:1", temp.path().join("code").join(file).display());
+        let expected = format!(
+            "Rename aborted: 2 problem(s) found in Python sources, nothing was written.\n  \
+             - [key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a1 ({}, {})\n  \
+             - [key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a2 ({}, {})",
+            call("f00.py"),
+            call("f01.py"),
+            call("f00.py"),
+            call("f02.py"),
+        );
+
+        for _ in 0..5 {
+            let error = rename(&config(&temp, "old", "new"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected);
+        }
+        assert_eq!(tree(&temp), before);
+    }
+
     #[test]
     fn test_rename_refuses_to_overwrite_a_target_it_does_not_read() {
         let temp = project(&[

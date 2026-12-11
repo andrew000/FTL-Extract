@@ -54,6 +54,15 @@
   attributes, so the keys under the other were reported as missing or with the wrong arguments; pyright also
   reported `reportRedeclaration`. Now the second and further such classes in one class get a number, `__Foo_2`,
   and each key keeps its own class.
+- The `key-message-conflict` and `key-path-conflict` lines for a key used in different forms in different files, and
+  the calls they named, changed from run to run and with the number of threads: they followed how the files were
+  split between threads. Now there is one line for each form that conflicts with the kept call, naming the first call
+  of that form, so the list is the same on every run and shorter: twelve files calling one key with three different
+  keyword arguments gave 7 to 9 lines, now 2.
+- The call kept for such a key, the first call without `**kwargs` by file path and position, also depended on that
+  split. `ftl check` takes the key's variables and `.ftl` file from it even after an `extraction` error, so `kwargs`
+  and `missing` could pass on one run and fail on another for the same code and locales. The extraction cache file
+  is now also written the same on every run.
 
 ### Performance
 

@@ -62,6 +62,12 @@ anything:
 - [key-message-conflict] Fluent key welcome is used with different keyword arguments: name and user (app/a.py:1:1, app/b.py:1:1)
 ```
 
+The first call of the key without [`**kwargs`](#calls-with-kwargs), by file path and then position, is the one the
+others are compared with; `ftl check` also takes the key's variables and `.ftl` file from it. Across files there is
+one line for each other set of keyword arguments, naming its first call, however many calls use it. Within one file
+each call is compared with the first call without `**kwargs` of that file, so a file with two sets of keyword
+arguments reports its own conflict as well.
+
 ## Calls with `**kwargs`
 
 ```python
@@ -74,7 +80,7 @@ i18n.get("welcome", **data)
   it saw, e.g. `welcome = welcome`.
 - `ftl check --check kwargs` skips the key.
 - Calls with `**` never conflict with other calls. The placeholder for a new key takes its variables from the first
-  call without `**`, or from the first call when every call uses `**`.
+  call without `**`, or from the first call when every call uses `**`; first by file path and then position.
 
 Run with `--verbose` to see which keys are affected:
 

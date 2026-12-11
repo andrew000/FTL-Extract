@@ -50,6 +50,10 @@ A key used with two different `_path` values aborts `ftl extract`:
 - [key-path-conflict] Fluent key x has different paths: a.ftl and b.ftl (app/b.py:1:1, app/b.py:2:1)
 ```
 
+The calls are compared with the first call without `**kwargs`, by file path and then position, or the first call
+when every call uses `**`; `ftl check` looks for the key in that call's file. Across files there is one line for each
+other `_path`, naming the call of that path that comes first by the same rule.
+
 ## Files `ftl` would not read
 
 A new file must be one `ftl` reads, or it would be created once and found unread by every run after it. `ftl` asks

@@ -61,7 +61,7 @@ impl FluentKey {
     /// Whether the call this key's variables come from passed `**kwargs`. `kwargs_unknown` is
     /// the first `**` call site among all occurrences; it is this occurrence exactly when the
     /// kept call is that site (a call without `**` always wins over one with it, see
-    /// [`merge_key_occurrence`]).
+    /// [`merge_key_occurrence`] and [`merge_key_across_files`]).
     pub(crate) fn kept_call_has_double_star(&self) -> bool {
         self.kwargs_unknown.is_some() && self.kwargs_unknown == self.source_location
     }
@@ -77,14 +77,16 @@ impl FluentKey {
 }
 
 /// Merges `other`, another occurrence of the key that `kept` already holds, into `kept`, and
-/// returns the conflict if the two cannot be reconciled. Shared by the same-file and the
-/// cross-file merge so the rule exists once:
+/// returns the conflict if the two cannot be reconciled. This is the merge within one file,
+/// where the calls come in source order; the merge between files is [`merge_key_across_files`],
+/// with the same rules for what conflicts:
 ///
 /// - different `_path=` values are a `KeyPathConflict`, whatever else the calls pass;
 /// - only calls without `**kwargs` are compared with each other: two of them with different
 ///   keyword arguments are a `KeyMessageConflict`, a call with `**` never conflicts;
 /// - the kept variables (placeholder, cache, check report) come from the first call without
-///   `**` by location, or from the first `**` call if there is no other;
+///   `**` by location, or from the first `**` call if there is no other; after a conflict the
+///   call kept before it stays, so each later call of the file is compared with it;
 /// - `kwargs_unknown` remembers the first `**` call site among all occurrences.
 pub(crate) fn merge_key_occurrence(
     kept: &mut FluentKey,
@@ -133,6 +135,119 @@ pub(crate) fn merge_key_occurrence(
     kept.kwargs_unknown = first_double_star;
 
     conflict
+}
+
+/// Whether the call of `a` is kept over the call of `b` as the key: a call without `**kwargs`
+/// beats one with it, and between equals the earlier call site (path, line, column) wins.
+pub(crate) fn call_precedes(a: &FluentKey, b: &FluentKey) -> bool {
+    match (a.kept_call_has_double_star(), b.kept_call_has_double_star()) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => a.source_location < b.source_location,
+    }
+}
+
+/// Whether `form`, a call of the key `kept` holds, can never be named by a conflict: it has the
+/// kept call's `_path` and either passes `**kwargs` or the kept call's keyword arguments. Any
+/// conflict it could take part in is reported with a call that precedes it, `kept` or one
+/// with the same form, so it need not be remembered.
+pub(crate) fn absorbed_by(kept: &FluentKey, form: &FluentKey) -> bool {
+    form.path == kept.path
+        && (form.kept_call_has_double_star()
+            || (!kept.kept_call_has_double_star() && form.entry == kept.entry))
+}
+
+/// Whether `a` and `b` are calls of the same form: the same `_path`, and both with `**kwargs`,
+/// or both without it and with the same keyword arguments.
+fn same_form(a: &FluentKey, b: &FluentKey) -> bool {
+    let a_star = a.kept_call_has_double_star();
+    a.path == b.path && a_star == b.kept_call_has_double_star() && (a_star || a.entry == b.entry)
+}
+
+/// Merges `other`, the key as another file (or another part of the scan) holds it, into `kept`,
+/// and returns the call to remember as another form of the key, if any; nothing is reported.
+/// The result does not depend on the order the calls come in:
+///
+/// - the kept call is the one that precedes every other by [`call_precedes`];
+/// - `kwargs_unknown` is the first `**` call site of all;
+/// - the call that loses is returned unless [`absorbed_by`] the kept one, so a project that
+///   calls each key in one form, `**kwargs` or not, remembers nothing.
+///
+/// The conflicts are built from the remembered forms once everything is merged, by
+/// [`other_form_conflicts`].
+pub(crate) fn merge_key_across_files(
+    kept: &mut FluentKey,
+    mut other: FluentKey,
+) -> Option<FluentKey> {
+    let first_double_star = match (&kept.kwargs_unknown, &other.kwargs_unknown) {
+        (Some(a), Some(b)) => Some(a.min(b).clone()),
+        (a, b) => a.as_ref().or(b.as_ref()).cloned(),
+    };
+    if call_precedes(&other, kept) {
+        std::mem::swap(kept, &mut other);
+    }
+    // [`FluentKey::kept_call_has_double_star`] still holds exactly when the kept call passed
+    // `**`: such a call is kept only while no call without `**` has been seen, and as the
+    // earliest of those seen it is the first `**` call of all. The loser keeps its own marker.
+    kept.kwargs_unknown = first_double_star;
+    (!absorbed_by(kept, &other)).then_some(other)
+}
+
+/// Adds `form`, a call of a key in a form other than the kept call's, to the remembered forms
+/// of the key: one call per form, the one that precedes the others by [`call_precedes`].
+pub(crate) fn remember_form(forms: &mut Vec<FluentKey>, form: FluentKey) {
+    match forms.iter_mut().find(|known| same_form(known, &form)) {
+        Some(known) => {
+            if call_precedes(&form, known) {
+                *known = form;
+            }
+        }
+        None => forms.push(form),
+    }
+}
+
+/// The conflicts of the kept call of a key with its other forms, remembered by
+/// [`merge_key_across_files`] and [`remember_form`]: one per other `_path` (a
+/// `KeyPathConflict`, with the call of that path that would be kept), and, between calls
+/// without `**kwargs` with the kept call's `_path`, one per other set of keyword arguments (a
+/// `KeyMessageConflict`, with its first call). Forms the kept call absorbs are skipped.
+pub(crate) fn other_form_conflicts(
+    kept: &FluentKey,
+    forms: Vec<FluentKey>,
+    diagnostics: &mut Vec<ExtractionDiagnostic>,
+) {
+    let kept_star = kept.kept_call_has_double_star();
+    let mut first_per_path: Vec<FluentKey> = Vec::new();
+    for form in forms {
+        if form.path != kept.path {
+            match first_per_path
+                .iter_mut()
+                .find(|first| first.path == form.path)
+            {
+                Some(first) => {
+                    if call_precedes(&form, first) {
+                        *first = form;
+                    }
+                }
+                None => first_per_path.push(form),
+            }
+        } else if !kept_star && !form.kept_call_has_double_star() && form.entry != kept.entry {
+            diagnostics.push(conflict_diagnostic(
+                ExtractionDiagnosticKind::KeyMessageConflict,
+                kept,
+                &form,
+                kwargs_conflict_message,
+            ));
+        }
+    }
+    for first in first_per_path {
+        diagnostics.push(conflict_diagnostic(
+            ExtractionDiagnosticKind::KeyPathConflict,
+            kept,
+            &first,
+            path_conflict_message,
+        ));
+    }
 }
 
 /// The placeholder message written for a key found in code: the key as text followed by one

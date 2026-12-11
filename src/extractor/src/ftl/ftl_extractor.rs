@@ -2657,14 +2657,15 @@ i18n.get("nested", _path="pages/main.ftl")
 
     /// The walk for `.ftl` files does not go into a hidden directory, so a file created there
     /// would be one the next run finds and has not read. The call is refused on the first run
-    /// already, whether or not the directory or the file exists.
+    /// already, whether or not the directory or the file exists: a new file as one the walk
+    /// would not read, one that exists as one it did not.
     #[test]
     fn test_extract_refuses_a_path_in_a_hidden_directory_on_the_first_run() {
-        for path in [
-            ".drafts",
-            ".drafts/menu.ftl",
-            "pages/.drafts/menu.ftl",
-            "pages\\\\.drafts",
+        for (path, hidden) in [
+            (".drafts", ".drafts"),
+            (".drafts/menu.ftl", ".drafts"),
+            ("pages/.drafts/menu.ftl", "pages/.drafts"),
+            ("pages\\\\.drafts", "pages/.drafts"),
         ] {
             for existing in [None, Some("draft = A carefully written translation\n")] {
                 let (temp, code_path, locales_path) = traversal_fixture(&format!(
@@ -2682,17 +2683,146 @@ i18n.get("nested", _path="pages/main.ftl")
                 for dry_run in [true, false, false] {
                     let mut cfg = config(code_path.clone(), locales_path.clone());
                     cfg.dry_run = dry_run;
-                    let error = extract(cfg).unwrap_err().to_string();
-                    assert!(error.contains("[invalid-path]"), "{path}: {error}");
-                    assert!(
-                        error.contains("is in a hidden directory"),
-                        "{path}: {error}"
-                    );
-                    assert!(error.contains("no .ftl files were written"), "{error}");
+                    let error = extract(cfg).unwrap_err().to_string().replace('\\', "/");
+                    if existing.is_some() && path == ".drafts/menu.ftl" {
+                        assert!(
+                            error.contains("refusing to overwrite it"),
+                            "{path}: {error}"
+                        );
+                    } else {
+                        assert!(
+                            error.contains(&format!(
+                                "refusing to create a file in a hidden directory, where `ftl` \
+                                 reads no files: `{hidden}` is a hidden directory (its name \
+                                 starts with `.`)"
+                            )),
+                            "{path}: {error}"
+                        );
+                    }
+                    assert!(error.contains("none of its files were written"), "{error}");
                     assert_eq!(entries_under(temp.path()), before, "{path}");
                 }
             }
         }
+    }
+
+    /// A new file that a `.gitignore` or `.ignore` of the locale leaves out of the walk would be
+    /// created once and found unread by every run after it. So every run refuses it, the first
+    /// one too, and names the rule.
+    #[test]
+    fn test_extract_refuses_a_new_ignored_file_on_every_run() {
+        for (ignore_file, rules, path, reason) in [
+            (
+                ".gitignore",
+                "build/\n",
+                "build/menu.ftl",
+                "`build` is ignored by the rule `build/` in `.gitignore`",
+            ),
+            (
+                ".ignore",
+                "wip.ftl\n",
+                "wip.ftl",
+                "`wip.ftl` is ignored by the rule `wip.ftl` in `.ignore`",
+            ),
+            (
+                "pages/.gitignore",
+                "wip.ftl\n",
+                "pages/wip.ftl",
+                "`pages/wip.ftl` is ignored by the rule `wip.ftl` in `pages/.gitignore`",
+            ),
+            // The rule of a directory above applies in one that does not exist yet.
+            (
+                ".ignore",
+                "*.wip.ftl\n",
+                "pages/new/menu.wip.ftl",
+                "`pages/new/menu.wip.ftl` is ignored by the rule `*.wip.ftl` in `.ignore`",
+            ),
+        ] {
+            let (temp, code_path, locales_path) = traversal_fixture(&format!(
+                "i18n.get(\"hello\")\ni18n.get(\"draft\", _path=\"{path}\")\n"
+            ));
+            let ignore_file = locales_path.join("en").join(ignore_file);
+            fs::create_dir_all(ignore_file.parent().unwrap()).unwrap();
+            fs::write(ignore_file, rules).unwrap();
+
+            // The first run, and the one after it.
+            let first = refused_for_en(&temp, &code_path, &locales_path);
+            let second = refused_for_en(&temp, &code_path, &locales_path);
+
+            assert_eq!(first, second);
+            assert!(
+                first.contains(&format!(
+                    "- {path}: refusing to create a file `ftl` would not read: {reason}"
+                )),
+                "{first}"
+            );
+        }
+    }
+
+    /// A hidden directory that an ignore file of the locale asks for, with a rule such as
+    /// `!.shown/`, is one the walk goes into: the file is written there, whether or not the
+    /// directory exists yet, and read back on the next run.
+    #[test]
+    fn test_extract_writes_into_a_hidden_directory_an_ignore_file_asks_for() {
+        for (ignore_file, existing_dir) in [
+            (".gitignore", false),
+            (".gitignore", true),
+            (".ignore", false),
+        ] {
+            let (temp, code_path, locales_path) = traversal_fixture(
+                "i18n.get(\"hello\")\ni18n.get(\"draft\", _path=\".shown/menu.ftl\")\n",
+            );
+            let en = locales_path.join("en");
+            fs::write(en.join(ignore_file), "!.shown/\n").unwrap();
+            if existing_dir {
+                fs::create_dir_all(en.join(".shown")).unwrap();
+            }
+            let target = en.join(".shown").join("menu.ftl");
+
+            extract(config(code_path.clone(), locales_path.clone())).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "draft = draft\n");
+
+            fs::write(&target, "draft = Translated\n").unwrap();
+            let stats = extract(config(code_path, locales_path)).unwrap();
+            assert!(stats.ftl_files_changed.is_empty());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "draft = Translated\n");
+            drop(temp);
+        }
+    }
+
+    /// On Windows a directory with the hidden attribute is hidden whatever its name, so a new
+    /// file in it is refused on every run, the first one too; a rule such as `!drafts/` asks
+    /// for it.
+    #[cfg(windows)]
+    #[test]
+    fn test_extract_refuses_a_new_file_in_a_directory_with_the_hidden_attribute() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"draft\", _path=\"drafts/menu.ftl\")\n",
+        );
+        let en = locales_path.join("en");
+        fs::create_dir_all(en.join("drafts")).unwrap();
+        ftl_path::hide_dir(&en.join("drafts"));
+
+        let first = refused_for_en(&temp, &code_path, &locales_path);
+        let second = refused_for_en(&temp, &code_path, &locales_path);
+
+        assert_eq!(first, second);
+        assert!(
+            first.contains(
+                "- drafts/menu.ftl: refusing to create a file in a hidden directory, where `ftl` \
+                 reads no files: `drafts` is a hidden directory (it has the hidden attribute)"
+            ),
+            "{first}"
+        );
+
+        fs::write(en.join(".gitignore"), "!drafts/\n").unwrap();
+        extract(config(code_path.clone(), locales_path.clone())).unwrap();
+        let target = en.join("drafts").join("menu.ftl");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "draft = draft\n");
+        fs::write(&target, "draft = Translated\n").unwrap();
+        let stats = extract(config(code_path, locales_path)).unwrap();
+        assert!(stats.ftl_files_changed.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "draft = Translated\n");
     }
 
     /// A `.ftl` file whose own name starts with `.` is read like any other, so the key goes
@@ -2984,7 +3114,8 @@ i18n.get("nested", _path="pages/main.ftl")
     /// An ignored directory is not one of those the walk goes into, so its name is not
     /// compared, as the names of the files in it are not: `Build/new.ftl` is a new file next to
     /// `build`, or in it where names ignore case. Nothing that exists is written over either
-    /// way. A hidden directory cannot be named by `_path=` at all.
+    /// way. Where names ignore case, `Build/new.ftl` lands in the ignored `build`, which is not
+    /// judged here: the rules are matched against the name as `_path=` spells it.
     #[test]
     fn test_extract_does_not_compare_directories_it_does_not_read() {
         let (temp, code_path, locales_path) =

@@ -30,24 +30,9 @@ pub(crate) fn raw_ftl_path_error(raw: &str) -> Option<&'static str> {
             return Some("has a directory or file name ending in `.` or a space");
         }
     }
-    // The walk for `.ftl` files does not go into a hidden directory. A file written there would
-    // be created once and found on the next run as a file that exists and was not read, which
-    // `extract` refuses to overwrite. A `.ftl` file whose own name starts with `.` is read.
-    let mut names = raw
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .peekable();
-    while let Some(name) = names.next() {
-        // The last name is a directory too when it has no extension: the default file goes
-        // into it.
-        let is_directory = names.peek().is_some() || Path::new(name).extension().is_none();
-        if is_directory && name.starts_with('.') {
-            return Some(
-                "is in a hidden directory (a name starting with `.`), where `ftl` reads no files \
-                 and could not merge into this one on the next run",
-            );
-        }
-    }
+    // A hidden or ignored directory is not refused here: whether the walk for `.ftl` files goes
+    // into it depends on the ignore files of each locale, where a rule such as `!.shown/` asks
+    // for a hidden one. [`check_write_path`] asks the walk, locale by locale, before writing.
     None
 }
 
@@ -73,10 +58,12 @@ pub(crate) fn is_fluent_identifier(key: &str) -> bool {
 /// The matcher already refuses such paths; this catches the ones that reach the writer another
 /// way, such as an extraction cache written by an older version.
 ///
-/// A file that was not read, `was_read` being whether it was, may not be in a hidden directory
-/// either: the walk for `.ftl` files does not go into one, so the next run would not read what
-/// this one writes. One that was read is in a directory a `.gitignore` asks for with a rule
-/// such as `!.shown/`, and is merged into where it is.
+/// A new file, one that was not read, `was_read` being whether it was, and does not exist, must
+/// be one the walk for `.ftl` files would read, or the next run would find it there unread and
+/// refuse to write it: not in a hidden directory, by name or by the hidden attribute of
+/// Windows, nor ignored by a `.gitignore` or `.ignore` of the locale. The walk itself answers,
+/// with [`common::ftl_walk_skip`], so a hidden directory that a rule such as `!.shown/` asks for
+/// is written into. A file that exists and was not read is [`check_unread_target`]'s.
 pub(crate) fn check_write_path(lang_dir: &Path, path: &Path, was_read: bool) -> Result<(), String> {
     if !path
         .components()
@@ -90,18 +77,6 @@ pub(crate) fn check_write_path(lang_dir: &Path, path: &Path, was_read: bool) -> 
     if !is_ftl_file(path) {
         return Err(format!(
             "{}: refusing to write a file that is not `.ftl`",
-            path.display()
-        ));
-    }
-    let in_hidden_directory = path.parent().is_some_and(|directories| {
-        directories.components().any(|component| {
-            matches!(component, Component::Normal(name) if name.as_encoded_bytes().starts_with(b"."))
-        })
-    });
-    if in_hidden_directory && !was_read {
-        return Err(format!(
-            "{}: refusing to create a file in a hidden directory (a name starting with `.`), \
-             where `ftl` reads no files",
             path.display()
         ));
     }
@@ -123,7 +98,27 @@ pub(crate) fn check_write_path(lang_dir: &Path, path: &Path, was_read: bool) -> 
             Err(_) => break,
         }
     }
-    Ok(())
+
+    if was_read || lang_dir.join(path).symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    match common::ftl_walk_skip(lang_dir, path) {
+        Ok(None) => Ok(()),
+        Ok(Some(skip @ common::WalkSkip::Hidden { .. })) => Err(format!(
+            "{}: refusing to create a file in a hidden directory, where `ftl` reads no files: \
+             {skip}",
+            path.display()
+        )),
+        Ok(Some(skip)) => Err(format!(
+            "{}: refusing to create a file `ftl` would not read: {skip}",
+            path.display()
+        )),
+        Err(error) => Err(format!(
+            "{}: refusing to create a file without knowing whether `ftl` would read it: \
+             {error:#}",
+            path.display()
+        )),
+    }
 }
 
 /// Refuses to write a file that exists although `ftl extract` did not read it, `was_read` being
@@ -329,6 +324,17 @@ pub(crate) fn link_dir(target: &Path, link: &Path) {
     }
 }
 
+/// Gives the directory `dir` the hidden attribute of Windows.
+#[cfg(all(test, windows))]
+pub(crate) fn hide_dir(dir: &Path) {
+    let status = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// Whether file names in `dir` ignore case, so that a file is found under any spelling of its
 /// name. That belongs to the volume, and on Linux to the directory, not to the operating
 /// system: APFS can tell names apart and ext4 can fold them. So it is looked up in the very
@@ -364,11 +370,8 @@ mod tests {
             "pages/.menu.ftl",
             "./.menu.ftl",
             ".menu.ftl/",
-        ] {
-            assert_eq!(raw_ftl_path_error(raw), None, "{raw}");
-        }
-        // A hidden directory, which the walk for `.ftl` files does not go into.
-        for raw in [
+            // A hidden directory is judged on the disk of each locale, by `check_write_path`:
+            // a rule such as `!.hidden/` makes the walk for `.ftl` files go into it.
             ".hidden/menu.ftl",
             ".hidden",
             ".hidden/",
@@ -380,11 +383,7 @@ mod tests {
             "..hidden/menu.ftl",
             ".hidden/.menu.ftl",
         ] {
-            let error = raw_ftl_path_error(raw);
-            assert!(
-                error.is_some_and(|error| error.contains("hidden directory")),
-                "{raw:?}: {error:?}"
-            );
+            assert_eq!(raw_ftl_path_error(raw), None, "{raw}");
         }
         for raw in [
             "/etc/menu.ftl",
@@ -475,6 +474,50 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn test_check_write_path_asks_the_walk_about_a_new_file() {
+        let temp = TempDir::new().unwrap();
+        let lang_dir = temp.path().join("en");
+        fs::create_dir_all(lang_dir.join("build")).unwrap();
+        fs::create_dir_all(lang_dir.join("pages")).unwrap();
+        fs::create_dir_all(lang_dir.join(".shown")).unwrap();
+        fs::write(lang_dir.join(".gitignore"), "build/\n!.shown/\n!.new/\n").unwrap();
+        fs::write(lang_dir.join("pages").join(".ignore"), "wip.ftl\n").unwrap();
+        let check = |path: &str, was_read: bool| {
+            check_write_path(&lang_dir, &path.split('/').collect::<PathBuf>(), was_read)
+                .map_err(|error| error.replace('\\', "/"))
+        };
+
+        let error = check("build/menu.ftl", false).unwrap_err();
+        assert_eq!(
+            error,
+            "build/menu.ftl: refusing to create a file `ftl` would not read: `build` is ignored \
+             by the rule `build/` in `.gitignore`"
+        );
+        let error = check("pages/wip.ftl", false).unwrap_err();
+        assert!(
+            error.ends_with("`pages/wip.ftl` is ignored by the rule `wip.ftl` in `pages/.ignore`"),
+            "{error}"
+        );
+        let error = check(".drafts/menu.ftl", false).unwrap_err();
+        assert!(
+            error.ends_with("`.drafts` is a hidden directory (its name starts with `.`)"),
+            "{error}"
+        );
+
+        // A hidden directory a rule asks for, whether or not it exists yet.
+        assert_eq!(check(".shown/menu.ftl", false), Ok(()));
+        assert_eq!(check(".new/menu.ftl", false), Ok(()));
+        // A file that was read is merged into where it is.
+        assert_eq!(check("build/menu.ftl", true), Ok(()));
+        // One that exists and was not read is `check_unread_target`'s.
+        fs::write(lang_dir.join("build").join("old.ftl"), "old = Old\n").unwrap();
+        assert_eq!(check("build/old.ftl", false), Ok(()));
+        assert!(
+            check_unread_target(&lang_dir, &PathBuf::from("build").join("old.ftl"), false).is_err()
+        );
     }
 
     #[test]

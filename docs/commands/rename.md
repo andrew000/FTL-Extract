@@ -84,9 +84,12 @@ there.
   (see above);
 - `--to` goes up out of the locale directory, has an empty or `.` segment (`./menu.ftl`), holds a backslash or a
   quote (write `pages/menu.ftl`, also on Windows), or is not a `.ftl` file;
-- `--to` is in a hidden directory, one whose name starts with `.`, such as `.drafts/menu.ftl`: `ftl` reads no files
-  there, so the next `ftl extract` could not merge into the file. It is the
-  [rule `_path=` has](../concepts/file-layout.md#choosing-a-file-with-_path);
+- the `--to` file would be a new file that `ftl` does not read: in a hidden directory, one whose name starts with `.`
+  such as `.drafts/menu.ftl` or on Windows one with the hidden attribute, or excluded by a `.gitignore` or `.ignore`
+  of the locale. The next `ftl extract` could not merge into the file. It holds in every locale `ftl rename` reads,
+  whether or not that locale defines the message, and a hidden directory that an ignore file asks for, with a rule
+  such as `!.shown/`, is allowed. It is the
+  [rule `_path=` has](../concepts/file-layout.md#files-ftl-would-not-read);
 - the `--to` file would be a new file that differs only in case from a file of a locale, in the whole path:
   `Menu.ftl` next to `menu.ftl`, `Pages/menu.ftl` next to `pages/menu.ftl`. The names are compared, on every
   platform and in every locale `ftl rename` reads, whether or not that locale defines the message. It is

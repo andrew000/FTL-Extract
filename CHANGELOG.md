@@ -11,6 +11,29 @@
   more than the call passes, since past that the message differs from the call anyway. This was listed under "Known
   limitations" in `SECURITY.md`; it is removed from there.
 
+### Breaking changes
+
+- `ftl extract` and `ftl rename --to` create no `.ftl` file that the walk of the locale would not read, and ask that
+  walk itself, locale by locale: a new file in a hidden directory, by name or on Windows by the hidden attribute, or
+  one a `.gitignore` or `.ignore` of the locale excludes, by its name or by a directory on the way. Before, such a
+  file in an ignored directory, or in a directory with the hidden attribute, was created by the first run and
+  refused by every run after it, as a file that exists and was not read. Now the first run refuses it too, before
+  it writes anything for that locale, and names the reason: `build/menu.ftl: refusing to create a file `ftl` would
+  not read: `build` is ignored by the rule `build/` in `.gitignore``. `ftl rename --to` checks every locale it
+  reads, whether or not that locale defines the message. A file that exists and was not read is still refused as
+  before.
+- A `_path=` in a hidden directory, such as `_path=".drafts/menu.ftl"`, is no longer an `invalid-path` error found in
+  the code: whether `ftl` reads that directory depends on the ignore files of each locale. Without a rule that asks
+  for it, `ftl extract` still refuses it from the first run, now with `refusing to create a file in a hidden
+  directory, where `ftl` reads no files: `.drafts` is a hidden directory (its name starts with `.`)`, and
+  `ftl check` reports the key as `missing` in that file instead of as an `extraction` error.
+
+### Fixed
+
+- `_path=".shown/menu.ftl"`, and `ftl rename --to .shown/menu.ftl`, were refused as a hidden directory even when the
+  locale's `.gitignore` or `.ignore` has `!.shown/` and `ftl` reads that directory. Such a file is now written, also
+  when `.shown` does not exist yet, and merged into on the next run.
+
 ### Performance
 
 - `ftl extract` no longer walks every message in use a second time to find what its attributes reference. That

@@ -646,6 +646,9 @@ mod tests {
             "pages\\menu.ftl",
             "pages/_default.ftl",
             "pages/.shown.ftl",
+            // The matcher accepts a hidden directory too: whether the walk for `.ftl` files
+            // reads it depends on the ignore files of each locale, which the writer asks.
+            ".hidden/menu.ftl",
         ] {
             assert!(
                 loads(
@@ -696,7 +699,6 @@ mod tests {
             "menu.ftl:stream",
             "menu.txt",
             "menu",
-            ".hidden/menu.ftl",
             "pages./menu.ftl",
             "pages /menu.ftl",
             "menu\n.ftl",

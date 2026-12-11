@@ -13,7 +13,7 @@ pub use fluent_variables::{
     CollectedVariables, FluentEntries, UnknownReference, VariableOptions, message_variables,
     term_variables, variables_of_messages,
 };
-pub use ftl_files::{FtlWalk, ftl_dirs, ftl_file_entries, ftl_files};
+pub use ftl_files::{FtlWalk, WalkSkip, ftl_dirs, ftl_file_entries, ftl_files, ftl_walk_skip};
 pub use ftl_source::{FtlSyntaxError, MAX_FTL_NESTING, parse_ftl, strip_bom};
 pub use hash::{FastHashMap, FastHashSet};
 pub use ignore_marker::IgnoreMarker;

@@ -121,3 +121,6 @@ The code path can also be a single file.
 Ignore files above the locale directory are not read; when a directory has both, `.gitignore` wins, and a rule such
 as `!.shown/` makes `ftl` go into that hidden directory. Symbolic links are not followed. `ftl stub` reads every
 `.ftl` file under its path, in hidden and ignored directories too.
+
+`ftl extract` and `ftl rename --to` create no file this walk would not read: see
+[Files `ftl` would not read](file-layout.md#files-ftl-would-not-read).

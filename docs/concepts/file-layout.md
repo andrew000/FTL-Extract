@@ -26,23 +26,16 @@ writes anything, a `_path` that:
 
 - goes up with `..`, or is absolute (`/x.ftl`, `C:/x.ftl`);
 - contains `:`, a control character, or a name ending in `.` or a space;
-- has another extension than `.ftl`, such as `_path="notes.txt"`;
-- is in a hidden directory, one whose name starts with `.`: `_path=".drafts/menu.ftl"`, or `_path=".drafts"`.
+- has another extension than `.ftl`, such as `_path="notes.txt"`.
 
 ```
 - [invalid-path] Fluent key "x" has _path="../x.ftl", which goes up with `..`; it must name a .ftl file inside the locale directory (app/a.py:1:1)
 ```
 
-`ftl` [does not go into hidden directories](keys.md#which-ftl-files-are-read) when it reads a locale. A file written
-into one would be created once and never read again, so the next run could not merge into it:
+A `_path` that `ftl` would not read, such as one in a hidden directory, is judged per locale, on its disk: see
+[Files `ftl` would not read](#files-ftl-would-not-read).
 
-```
-- [invalid-path] Fluent key "x" has _path=".drafts/menu.ftl", which is in a hidden directory (a name starting with `.`), where `ftl` reads no files and could not merge into this one on the next run; it must name a .ftl file inside the locale directory (app/a.py:1:1)
-```
-
-A `.ftl` file whose own name starts with `.` is read like any other, so `_path=".menu.ftl"` is allowed.
-
-`ftl check` reports the same call as an `extraction` error. `ftl extract` also does not write through a symlink or
+`ftl check` reports an `invalid-path` call as an `extraction` error. `ftl extract` also does not write through a symlink or
 junction inside the locale directory; the locale directory itself may be a link.
 
 A key must be a Fluent identifier: a Latin letter, then Latin letters, digits, `-` and `_`. Any other key, such as
@@ -56,6 +49,32 @@ A key used with two different `_path` values aborts `ftl extract`:
 ```
 - [key-path-conflict] Fluent key x has different paths: a.ftl and b.ftl (app/b.py:1:1, app/b.py:2:1)
 ```
+
+## Files `ftl` would not read
+
+A new file must be one `ftl` reads, or it would be created once and found unread by every run after it. `ftl` asks
+the same walk it [reads a locale with](keys.md#which-ftl-files-are-read), locale by locale, and refuses, from the
+first run and before it writes anything for that locale, a new file that:
+
+- is in a hidden directory: one whose name starts with `.`, such as `_path=".drafts/menu.ftl"` or `_path=".drafts"`,
+  and on Windows one with the hidden attribute;
+- is excluded by a `.gitignore` or `.ignore` inside the locale directory, by its name or by a directory on the way.
+
+The message names the reason, and the ignore file and its rule:
+
+```
+.drafts/menu.ftl: refusing to create a file in a hidden directory, where `ftl` reads no files: `.drafts` is a hidden directory (its name starts with `.`)
+build/menu.ftl: refusing to create a file `ftl` would not read: `build` is ignored by the rule `build/` in `.gitignore`
+```
+
+A hidden directory that an ignore file asks for, with a rule such as `!.shown/` in the locale's `.gitignore`, is read,
+so `_path=".shown/menu.ftl"` is written there, also when `.shown` does not exist yet. A directory that does not exist
+yet has no hidden attribute and no ignore file of its own: its name and the rules above it decide. The rules are
+matched against the names as `_path` spells them.
+
+A `.ftl` file whose own name starts with `.` is read like any other, so `_path=".menu.ftl"` is allowed.
+
+[`ftl rename --to`](../commands/rename.md#when-it-refuses) follows the same rule for the file it would create.
 
 ## Files `ftl extract` does not overwrite
 

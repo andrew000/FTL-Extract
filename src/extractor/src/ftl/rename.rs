@@ -694,6 +694,14 @@ fn rename_in_locale(
                 collisions.join("; ")
             );
         }
+        // Nor may it be a file the walk for `.ftl` files would not read, hidden or ignored in
+        // this locale: the next `extract` would find it there unread.
+        if let Err(error) = ftl_path::check_write_path(locale_dir, &to, false) {
+            bail!(
+                "Rename aborted, nothing was written: in {}, {error}",
+                locale_dir.display()
+            );
+        }
     }
 
     // Rename the definition and every reference to it.
@@ -1639,8 +1647,8 @@ mod tests {
 
     /// An ignored directory is not one the walk goes into, so its name is not compared, as the
     /// names of the files in it are not. The file is new next to it, or in it where names
-    /// ignore case, and nothing that exists is written over. A hidden directory cannot be
-    /// named by `--to` at all.
+    /// ignore case, and nothing that exists is written over. The ignore rules are matched
+    /// against the name as `--to` spells it.
     #[test]
     fn test_rename_does_not_compare_directories_it_does_not_read() {
         let temp = project(&[
@@ -1672,11 +1680,11 @@ mod tests {
                 fs::create_dir_all(&drafts).unwrap();
                 fs::write(drafts.join("x.ftl"), "kept = Kept\n").unwrap();
             }
-            for (to, dry_run) in [
-                (".drafts/x.ftl", false),
-                (".drafts/x.ftl", true),
-                (".drafts", false),
-                ("pages/.drafts/x.ftl", false),
+            for (to, dry_run, hidden) in [
+                (".drafts/x.ftl", false, ".drafts"),
+                (".drafts/x.ftl", true, ".drafts"),
+                (".drafts", false, ".drafts"),
+                ("pages/.drafts/x.ftl", false, "pages/.drafts"),
             ] {
                 let mut cfg = config(&temp, "a", "a");
                 cfg.to = Some(to.to_string());
@@ -1684,7 +1692,18 @@ mod tests {
 
                 let error = refused(&temp, &cfg);
 
-                assert!(error.contains("is in a hidden directory"), "{to}: {error}");
+                // A new file as one the walk would not read, one that exists as one it did not.
+                if with_existing && to == ".drafts/x.ftl" {
+                    assert!(error.contains("exists but is not one of"), "{to}: {error}");
+                } else {
+                    assert!(
+                        error.contains(&format!(
+                            "refusing to create a file in a hidden directory, where `ftl` reads \
+                             no files: `{hidden}` is a hidden directory (its name starts with `.`)"
+                        )),
+                        "{to}: {error}"
+                    );
+                }
             }
         }
 
@@ -1699,6 +1718,115 @@ mod tests {
         assert_eq!(read(&temp, "locales/en/.drafts.ftl"), "a = A\n");
         let stats = extract(extract_config(&temp, &["en"])).unwrap();
         assert!(stats.ftl_files_changed.is_empty());
+    }
+
+    /// A `--to` file that an ignore file of the locale leaves out of the walk would be created
+    /// once, and the next `extract` would find it unread. It is refused, every time, with the
+    /// rule named.
+    #[test]
+    fn test_rename_refuses_an_ignored_target() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+            ("locales/en/.gitignore", "build/\n"),
+            ("locales/en/pages/.ignore", "wip.ftl\n"),
+        ]);
+        for (to, reason) in [
+            (
+                "build/x.ftl",
+                "`build` is ignored by the rule `build/` in `.gitignore`",
+            ),
+            (
+                "pages/wip.ftl",
+                "`pages/wip.ftl` is ignored by the rule `wip.ftl` in `pages/.ignore`",
+            ),
+        ] {
+            let mut errors = Vec::new();
+            for dry_run in [true, false, false] {
+                let mut cfg = config(&temp, "a", "a");
+                cfg.to = Some(to.to_string());
+                cfg.dry_run = dry_run;
+                errors.push(refused(&temp, &cfg));
+            }
+            assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
+            assert!(
+                errors[0].contains(&format!(
+                    "{to}: refusing to create a file `ftl` would not read: {reason}"
+                )),
+                "{}",
+                errors[0]
+            );
+        }
+    }
+
+    /// The rule holds in a locale that does not define the message too: the calls get the
+    /// `_path=` for every locale, and the next `extract` would have to create the file there.
+    #[test]
+    fn test_rename_refuses_a_target_another_locale_ignores() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+            ("locales/uk/_default.ftl", "other = Інше\n"),
+            ("locales/uk/.gitignore", "build/\n"),
+        ]);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some("build/x.ftl".to_string());
+
+        let error = refused(&temp, &cfg);
+
+        assert!(error.contains("locales/uk"), "{error}");
+        assert!(
+            error.contains("`build` is ignored by the rule `build/` in `.gitignore`"),
+            "{error}"
+        );
+    }
+
+    /// A hidden directory that an ignore file asks for, with a rule such as `!.shown/`, is read,
+    /// so `--to` may move the message there, and `extract` finds it there.
+    #[test]
+    fn test_rename_moves_into_a_hidden_directory_an_ignore_file_asks_for() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\ni18n.get(\"b\")\n"),
+            ("locales/en/_default.ftl", "a = A\nb = B\n"),
+            ("locales/en/.gitignore", "!.shown/\n"),
+        ]);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some(".shown/x.ftl".to_string());
+
+        rename(&cfg).unwrap();
+
+        assert_eq!(read(&temp, "locales/en/.shown/x.ftl"), "a = A\n");
+        let stats = extract(extract_config(&temp, &["en"])).unwrap();
+        assert!(
+            stats.ftl_files_changed.is_empty(),
+            "{:?}",
+            stats.ftl_files_changed
+        );
+        assert_eq!(read(&temp, "locales/en/.shown/x.ftl"), "a = A\n");
+    }
+
+    /// On Windows a directory with the hidden attribute is hidden whatever its name.
+    #[cfg(windows)]
+    #[test]
+    fn test_rename_refuses_a_target_in_a_directory_with_the_hidden_attribute() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+        ]);
+        let drafts = temp.path().join("locales").join("en").join("drafts");
+        fs::create_dir_all(&drafts).unwrap();
+        ftl_path::hide_dir(&drafts);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some("drafts/x.ftl".to_string());
+
+        let first = refused(&temp, &cfg);
+        let second = refused(&temp, &cfg);
+
+        assert_eq!(first, second);
+        assert!(
+            first.contains("`drafts` is a hidden directory (it has the hidden attribute)"),
+            "{first}"
+        );
     }
 
     #[test]

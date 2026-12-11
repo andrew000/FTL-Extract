@@ -14,11 +14,12 @@
   3.11, its default, and whose findings `ftl` never used; Python code is now parsed for a later version, which skips
   it, and gives the same tree and the same errors.
 - `ftl extract` took time that grows with the square of a chain of messages that each reference the next, when the
-  code uses every message of it: about 2 seconds for 5 000 messages and 10 seconds for 10 000. One key at a time, the
+  code uses every message of it: about 2 seconds for 5 000 messages and 8 seconds for 10 000. One key at a time, the
   rest of the chain was read again for every key. Now the variables and the references of all the keys of a locale
   are worked out together, reading each message once, and the variables of a message are gathered only up to one
-  more than the call passes, since past that the message differs from the call anyway. This was listed under "Known
-  limitations" in `SECURITY.md`; it is removed from there.
+  more than the call passes, since past that the message differs from the call anyway: 10 000 messages take 0.05
+  seconds and 200 000 about a second. This was listed under "Known limitations" in `SECURITY.md`; it is removed
+  from there.
 - Log messages kept the characters that set the direction of text (U+061C, U+200E, U+200F, U+202A–U+202E,
   U+2066–U+2069), so a path, key or locale name quoted in the log could read as another: `a\u{202e}lft.b` shows
   as `ab.tfl`. Every log message now prints them as `\u{…}`, as the paths and keys of `ftl check` already did.
@@ -78,7 +79,11 @@
 - `ftl rename` parses each Python file once instead of twice: the pass that extracts the keys also finds the calls
   to rewrite, so a file that the rename does not touch is parsed once. A file that is rewritten is parsed once more,
   to check that the rewritten code still gives the expected keys; before, it was parsed three times. As before, a
-  rename that fails any check writes nothing.
+  rename that fails any check writes nothing. On a project of 2 000 Python files and five locales a rename took
+  0.30 seconds and now takes 0.27.
+- Measured with the `extract_bench` benchmarks on Windows, `ftl extract` is about 4% faster than 0.13.1 on 2 000 keys
+  in ten locales (8.4 ms to 8.1 ms) and within the noise of 0.13.1 on the project benchmarks. It is still slower than
+  0.13.0, by about 13% on that benchmark (7.1 ms).
 
 ### Internal
 

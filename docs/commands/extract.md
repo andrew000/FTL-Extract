@@ -62,7 +62,7 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 
   ```
   [ERROR cli] Error during extraction: Extraction aborted: 1 problem found in Python sources, no .ftl files were written.
-        - [key-message-conflict] Fluent key welcome is used with different keyword arguments: name and user (app/a.py:1:1, app/b.py:1:1)
+            - [key-message-conflict] Fluent key welcome is used with different keyword arguments: name and user (app/a.py:1:1, app/b.py:1:1)
   ```
 
 ## Options
@@ -129,9 +129,8 @@ Linux and macOS).
     ```diff
     --- a/app/locales/uk/buttons.ftl
     +++ b/app/locales/uk/buttons.ftl
-    @@ -1 +1,3 @@
+    @@ -1 +1,2 @@
      button-ok = Гаразд
-    +
     +button-help = button-help
     ```
 

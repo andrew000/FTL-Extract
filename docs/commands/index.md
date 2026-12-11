@@ -29,5 +29,5 @@ ftl [--config <PATH>] [-v] <COMMAND>
 | Code | Meaning                                                                                              |
 |------|------------------------------------------------------------------------------------------------------|
 | `0`  | Success. For `ftl check`, no diagnostic reached the `fail-on` severity.                              |
-| `1`  | The command ran and failed: `ftl check` found problems, `ftl stats --fail-under` found a locale below it, `ftl extract --dry-run` would change a file, `ftl rename` refuses, a file could not be parsed or written, or `pyproject.toml` is invalid TOML. |
+| `1`  | The command ran and failed: `ftl check` found problems, `ftl stats --fail-under` found a locale below it, `ftl extract --dry-run` would change a file, `ftl extract` or `ftl rename` refuses, a file could not be parsed or written, or `pyproject.toml` is invalid TOML. |
 | `2`  | Usage or configuration error: a required path is missing, an option has an unknown value, or a locale does not exist. `ftl stats` also exits `2` on a file that does not parse. |

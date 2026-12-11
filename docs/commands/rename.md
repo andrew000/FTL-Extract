@@ -76,8 +76,8 @@ there.
 - a name is not a Fluent identifier, or is a term (`-brand`): only messages are renamed;
 - the new name is already used in code, or already defined in a locale;
 - the old name is neither used in code nor defined in any locale;
-- a Python file or a `.ftl` file of a renamed locale does not parse, or a call is an `invalid-key` or `invalid-path`
-  error;
+- a Python file or a `.ftl` file of a renamed locale does not parse, or a call is an `invalid-key`, `invalid-path`
+  or `invalid-kwarg` error, or a key is used with different files or keyword arguments;
 - a locale defines the old name more than once;
 - a call cannot be rewritten: its key is split across several string literals (`"menu-" "title"`), its `_path=` is
   not a string literal while `--to` is given, or it goes through attributes and the new name cannot be attributes
@@ -99,8 +99,9 @@ there.
   `Pages and pages: differ only in case, which is one directory on Windows and macOS; refusing to write into them`.
   A directory spelled as one that exists is that directory, also when another next to it differs only in case.
   Ignored directories are not compared;
-- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, also when it is
-  spelled in another case on a disk that ignores case. Writing it would drop what it holds.
+- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, in a directory with the
+  hidden attribute on Windows, also when it is spelled in another case on a disk that ignores case. Writing it
+  would drop what it holds.
 
 After rewriting, the code is scanned again to make sure the new key is found at the same calls, with the same
 keyword arguments and in the same file, and the locale files are parsed again.

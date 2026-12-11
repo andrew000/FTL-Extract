@@ -227,8 +227,9 @@ output-format = "terminal"
 report-path = "reports/ftl-check"
 report-format = "json"
 
-# Per-check severity overrides. Defaults: stale and untranslated are warnings,
-# everything else is an error.
+# Per-check severity overrides. Defaults: stale, untranslated, parity and variables are
+# warnings, everything else is an error; an f-string key that matches no message, which
+# `missing` reports, is a warning too.
 # severity = { stale = "error", untranslated = "warn" }
 
 # Check presets:

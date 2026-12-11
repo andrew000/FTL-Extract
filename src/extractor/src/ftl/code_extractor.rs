@@ -919,6 +919,61 @@ class Mock:
         });
     }
 
+    /// Nested f-strings, format specs and brackets past the ceiling are a parse error with a
+    /// line and a column, and the parser never sees the file; up to the ceiling the key at the
+    /// bottom is found.
+    #[test]
+    fn test_code_nested_past_the_ceiling_is_a_parse_error_without_parsing() {
+        use crate::ftl::python_source::tests::{on_a_small_stack, quadratic_forms};
+        use crate::ftl::python_source::{MAX_PYTHON_NESTING, PARSER_RUNS};
+
+        on_a_small_stack(|| {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("deep.py");
+            for depth in [MAX_PYTHON_NESTING + 1, 80_000] {
+                for (name, source) in quadratic_forms(depth) {
+                    let source = format!("import i18n\n{source}");
+                    std::fs::write(&path, &source).unwrap();
+
+                    let runs = PARSER_RUNS.with(std::cell::Cell::get);
+                    let (keys, _, diagnostics) =
+                        super::parse_file(&path, source.len() as u64, i18n_options());
+
+                    assert_eq!(PARSER_RUNS.with(std::cell::Cell::get), runs, "{name}");
+                    assert!(keys.is_empty(), "{name} at {depth}");
+                    assert_eq!(diagnostics.len(), 1, "{name} at {depth}");
+                    assert_eq!(diagnostics[0].kind, ExtractionDiagnosticKind::ParseError);
+                    assert!(
+                        diagnostics[0]
+                            .message
+                            .contains("nested deeper than 1000 levels"),
+                        "{}",
+                        diagnostics[0].message
+                    );
+                    // The bracket that goes over, on the second line.
+                    let line_start = "import i18n\n".len();
+                    let offset = source[line_start..]
+                        .match_indices(['(', '{'])
+                        .nth(MAX_PYTHON_NESTING)
+                        .unwrap()
+                        .0;
+                    let location = &diagnostics[0].locations[0];
+                    assert_eq!((location.line, location.column), (2, offset + 1), "{name}");
+                }
+            }
+
+            for (name, source) in quadratic_forms(MAX_PYTHON_NESTING) {
+                std::fs::write(&path, &source).unwrap();
+                let runs = PARSER_RUNS.with(std::cell::Cell::get);
+                let (keys, _, diagnostics) =
+                    super::parse_file(&path, source.len() as u64, i18n_options());
+                assert_eq!(PARSER_RUNS.with(std::cell::Cell::get), runs + 1, "{name}");
+                assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+                assert!(keys.contains_key("deep"), "{name}");
+            }
+        });
+    }
+
     /// The pre-check never skips a file the matcher would find a key in, wherever Python
     /// allows whitespace, line breaks or comments around the key; and it does skip files
     /// where the key is only part of a longer identifier.

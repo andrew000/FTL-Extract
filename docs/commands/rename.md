@@ -76,7 +76,8 @@ there.
 - a name is not a Fluent identifier, or is a term (`-brand`): only messages are renamed;
 - the new name is already used in code, or already defined in a locale;
 - the old name is neither used in code nor defined in any locale;
-- a Python file or a `.ftl` file of a renamed locale does not parse, or a call is an `invalid-key`, `invalid-path`
+- a Python file or a `.ftl` file of a renamed locale does not parse (a Python file whose brackets nest deeper than
+  1000 levels counts as one that does not parse), or a call is an `invalid-key`, `invalid-path`
   or `invalid-kwarg` error, or a key is used with different files or keyword arguments;
 - a locale defines the old name more than once;
 - a call cannot be rewritten: its key is split across several string literals (`"menu-" "title"`), its `_path=` is

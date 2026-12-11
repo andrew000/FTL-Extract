@@ -38,13 +38,4 @@ These commands write to the disk:
 It is a vulnerability when the content of that checkout makes `ftl` write, overwrite or delete a
 file anywhere else, write a stub that is more than declarations, crash, hang or use memory out of
 proportion to the size of the input, print control sequences to the terminal, or makes `ftl check`
-pass on input it should reject. The cases under [Known limitations](#known-limitations) are the
-exception: they are not treated as vulnerabilities.
-
-## Known limitations
-
-The time `ftl extract` takes grows with the square of the input for Python f-strings nested inside
-each other, and that is not fixed yet: about 2 seconds at 40 000 levels, a file of 200 KB, and 8
-seconds at 80 000; `ftl check` and `ftl rename` are slowed the same way when they parse that code.
-It is a slowdown, not a crash, and until it is fixed a report of it is not treated as a
-vulnerability.
+pass on input it should reject.

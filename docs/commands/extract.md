@@ -49,7 +49,9 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 - A `.ftl` file has a syntax error. `ftl check --check syntax` shows the file, line and column. Placeables and call
   arguments nested deeper than 100 levels are a syntax error too.
 - A Python file cannot be read or parsed. Keys used in that file would otherwise look unused and be commented out.
-  Pass `--allow-parse-errors` to skip such files with a warning.
+  Pass `--allow-parse-errors` to skip such files with a warning. Brackets nested deeper than 1000 levels, the braces
+  of f-string replacement fields included, are a `parse-error` too, at the bracket that goes past the limit; brackets
+  in strings and comments do not count.
 - A `_path=` does not name a `.ftl` file inside the locale directory (`invalid-path`), or a key is not a Fluent
   identifier (`invalid-key`); see [File layout](../concepts/file-layout.md#choosing-a-file-with-_path).
 - A keyword argument is not a Fluent variable name (`invalid-kwarg`); see

@@ -4,6 +4,15 @@
 
 ### Security
 
+- Python code nested deeply in f-strings took time that grew with the square of the depth: seconds for a few hundred
+  kilobytes of `f"{f"{…}"}"` or `f"{x:{…}}"`, in every command that reads the code. Brackets, the braces of f-string
+  replacement fields among them, may now nest at most 1000 levels deep; Python itself stops at 200. A deeper file is
+  a `parse-error` at the bracket that goes past the limit, with a line and a column, in `ftl extract`, `ftl check` and
+  `ftl rename`, and `--allow-parse-errors` skips it as any other file that does not parse. The file is refused before
+  it is parsed. Brackets in strings, bytes literals, comments and docstrings do not count. The time went into a scan
+  of every replacement field for syntax that Python 3.11 does not allow, which the parser runs when it parses for
+  3.11, its default, and whose findings `ftl` never used; Python code is now parsed for a later version, which skips
+  it, and gives the same tree and the same errors.
 - `ftl extract` took time that grows with the square of a chain of messages that each reference the next, when the
   code uses every message of it: about 2 seconds for 5 000 messages and 10 seconds for 10 000. One key at a time, the
   rest of the chain was read again for every key. Now the variables and the references of all the keys of a locale
@@ -13,6 +22,8 @@
 
 ### Breaking changes
 
+- A Python file with brackets or f-string replacement fields nested deeper than 1000 levels no longer parses: see
+  "Security" above.
 - `ftl extract` and `ftl rename --to` create no `.ftl` file that the walk of the locale would not read, and ask that
   walk itself, locale by locale: a new file in a hidden directory, by name or on Windows by the hidden attribute, or
   one a `.gitignore` or `.ignore` of the locale excludes, by its name or by a directory on the way. Before, such a

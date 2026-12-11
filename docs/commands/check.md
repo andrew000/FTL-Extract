@@ -68,7 +68,7 @@ finds exactly the keys `ftl extract` finds.
 | `kwargs`       | yes                 | Messages whose variables differ from the keyword arguments in code.     |
 | `parity`       |                     | Messages and `.ftl` files that a locale has and the [reference locale](#reference-locale) does not, or the other way round. |
 | `variables`    |                     | Messages whose variables differ from the same message in the reference locale. |
-| `extraction`   | yes                 | Python files that cannot be read or parsed, and the calls `ftl extract` refuses: `invalid-key`, `invalid-path`, `invalid-kwarg`, and a key used with different files or keyword arguments. Reported by `missing`, `stale` and `kwargs`, since their results are incomplete while such files or calls exist. |
+| `extraction`   | yes                 | Python files that cannot be read or parsed (brackets and f-string replacement fields nested deeper than 1000 levels count as not parsed), and the calls `ftl extract` refuses: `invalid-key`, `invalid-path`, `invalid-kwarg`, and a key used with different files or keyword arguments. Reported by `missing`, `stale` and `kwargs`, since their results are incomplete while such files or calls exist. |
 
 `--check all`, or no `--check` at all, runs every check, so it needs a code path too; without one the command exits
 with `2`. To check only the locale files, list the checks: `--check syntax --check references --check untranslated`.

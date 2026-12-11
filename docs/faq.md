@@ -64,6 +64,9 @@ is in another file than the one the call names.
 A file that cannot be parsed would make all of its keys look unused, and `ftl extract` would comment them out. Fix
 the file, exclude it with `-E`, or pass `--allow-parse-errors` to skip it with a warning.
 
+A file whose brackets, f-string replacement fields among them, nest deeper than 1000 levels is not parsed at all and
+counts as such a file; Python itself stops at 200.
+
 ## Does the cache need to be committed?
 
 No. The default `.ftl-extract-cache/` directory holds a `.gitignore` that ignores everything in it, so git skips it

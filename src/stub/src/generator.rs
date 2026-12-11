@@ -1,6 +1,7 @@
 use crate::tree::{Metadata, TreeNode, sorted_keys};
 use anyhow::Result;
 use indexmap::IndexMap;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 pub fn generate_stub_content(tree: &IndexMap<String, TreeNode>) -> Result<String> {
@@ -43,9 +44,11 @@ fn generate_class_body(
 
     content.push('\n');
 
+    // The classes declared in this body so far, so that no two of them share a name.
+    let mut class_names = HashSet::new();
     for key in keys {
         let node = tree.get(&key).unwrap();
-        generate_node(key, node, content, indent_level)?;
+        generate_node(key, node, &mut class_names, content, indent_level)?;
     }
 
     Ok(())
@@ -54,18 +57,21 @@ fn generate_class_body(
 fn generate_node(
     key: String,
     node: &TreeNode,
+    class_names: &mut HashSet<String>,
     content: &mut String,
     indent_level: usize,
 ) -> Result<()> {
     match node {
         TreeNode::Branch(children) => {
-            generate_inner_class(&key, children, content, indent_level)?;
+            let class_name = unique_class_name(&key, class_names);
+            generate_inner_class(&key, &class_name, children, content, indent_level)?;
         }
         TreeNode::Leaf { meta, children } => {
             if children.is_empty() {
                 generate_method(&key, meta, content, indent_level);
             } else {
-                generate_overloaded_node(&key, meta, children, content, indent_level)?;
+                let class_name = unique_class_name(&key, class_names);
+                generate_overloaded_node(&key, &class_name, meta, children, content, indent_level)?;
             }
         }
     }
@@ -73,9 +79,35 @@ fn generate_node(
     Ok(())
 }
 
+/// The name of the class that holds the keys under `key`: `__` and `key` in PascalCase.
+///
+/// PascalCase is not one to one: `foo_bar` and `fooBar` both give `__FooBar`, `foo` and `Foo`
+/// both give `__Foo`. Declared twice in one class, the name is taken by type checkers for one
+/// of the two, and the keys under the other read as missing or with the wrong arguments. So
+/// the second and further classes of a name, in the sorted order of their keys, get `_2`, `_3`
+/// and so on. PascalCase has no `_` in it, so such a name cannot be another key's.
+fn unique_class_name(key: &str, class_names: &mut HashSet<String>) -> String {
+    let base = inner_class_name(key);
+    let mut name = base.clone();
+    let mut number = 1;
+    while class_names.contains(&name) {
+        number += 1;
+        name = format!("{base}_{number}");
+    }
+    class_names.insert(name.clone());
+    name
+}
+
+/// `__` and `key` in PascalCase, the class name of `key` when no other key in the same class
+/// has it.
+fn inner_class_name(key: &str) -> String {
+    format!("__{}", to_pascal_case(key))
+}
+
 /// Generates both a `@staticmethod @overload` and an inner class with the same name.
 fn generate_overloaded_node(
     key: &str,
+    class_name: &str,
     meta: &Metadata,
     children: &IndexMap<String, TreeNode>,
     content: &mut String,
@@ -110,7 +142,7 @@ fn generate_overloaded_node(
     let _ = writeln!(content, "{}    ...", indent);
     content.push('\n');
 
-    generate_inner_class(key, children, content, indent_level)?;
+    generate_inner_class(key, class_name, children, content, indent_level)?;
 
     Ok(())
 }
@@ -175,12 +207,12 @@ fn generate_method(key: &str, meta: &Metadata, content: &mut String, indent_leve
 /// Emits `class __Foo:` followed by `foo = __Foo` so the key is accessible as both a callable and a namespace.
 fn generate_inner_class(
     key: &str,
+    class_name: &str,
     children: &IndexMap<String, TreeNode>,
     content: &mut String,
     indent_level: usize,
 ) -> Result<()> {
     let indent = "    ".repeat(indent_level);
-    let class_name = format!("__{}", to_pascal_case(key));
 
     let _ = writeln!(content, "{}class {}:", indent, class_name);
     generate_class_body(children, content, indent_level + 1)?;
@@ -330,6 +362,78 @@ mod tests {
     }
 
     #[test]
+    fn test_unique_class_name_numbers_the_names_pascal_case_merges() {
+        let mut class_names = HashSet::new();
+        let names: Vec<String> = ["Foo", "fooBar", "foo", "foo_bar", "foo__bar", "menu"]
+            .into_iter()
+            .map(|key| unique_class_name(key, &mut class_names))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "__Foo",
+                "__FooBar",
+                "__Foo_2",
+                "__FooBar_2",
+                "__FooBar_3",
+                "__Menu"
+            ]
+        );
+        // Another class body starts over.
+        assert_eq!(unique_class_name("foo", &mut HashSet::new()), "__Foo");
+    }
+
+    #[test]
+    fn test_keys_with_the_same_pascal_case_get_classes_of_their_own() -> Result<()> {
+        let leaf = |translation: &str| {
+            TreeNode::new_leaf(Metadata {
+                args: vec![],
+                translation: translation.to_string(),
+            })
+        };
+        let branch = |translation: &str| {
+            let mut children = IndexMap::new();
+            children.insert("x".to_string(), leaf(translation));
+            children
+        };
+        let mut tree = IndexMap::new();
+        tree.insert("foo_bar".to_string(), TreeNode::Branch(branch("First")));
+        tree.insert("fooBar".to_string(), TreeNode::Branch(branch("Second")));
+        // A key that is a message and a prefix is declared through the same kind of class.
+        tree.insert(
+            "foo".to_string(),
+            TreeNode::Leaf {
+                meta: Metadata {
+                    args: vec![],
+                    translation: "Lower".to_string(),
+                },
+                children: branch("Lower x"),
+            },
+        );
+        tree.insert("Foo".to_string(), TreeNode::Branch(branch("Upper x")));
+
+        let content = generate_stub_content(&tree)?;
+
+        for declaration in [
+            "    class __Foo:\n",
+            "    class __Foo_2:\n",
+            "    class __FooBar:\n",
+            "    class __FooBar_2:\n",
+        ] {
+            assert_eq!(content.matches(declaration).count(), 1, "{content}");
+        }
+        for alias in [
+            "    Foo = __Foo\n",
+            "    foo = __Foo_2\n",
+            "    fooBar = __FooBar\n",
+            "    foo_bar = __FooBar_2\n",
+        ] {
+            assert!(content.contains(alias), "{alias:?} in:\n{content}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_generate_i18n_context_class() -> Result<()> {
         let mut content = String::new();
         generate_i18n_context_class(&mut content)?;
@@ -389,7 +493,13 @@ mod tests {
         );
 
         let mut content = String::new();
-        generate_inner_class("TestClass", &children, &mut content, 1)?;
+        generate_inner_class(
+            "TestClass",
+            &inner_class_name("TestClass"),
+            &children,
+            &mut content,
+            1,
+        )?;
 
         assert!(content.contains("class __TestClass:"));
         assert!(content.contains("def test(**kwargs: Any)"));
@@ -425,7 +535,14 @@ mod tests {
         };
 
         let mut content = String::new();
-        generate_overloaded_node("overloaded", &meta, &children, &mut content, 1)?;
+        generate_overloaded_node(
+            "overloaded",
+            &inner_class_name("overloaded"),
+            &meta,
+            &children,
+            &mut content,
+            1,
+        )?;
 
         assert!(content.contains("@staticmethod"));
         assert!(content.contains("@overload"));

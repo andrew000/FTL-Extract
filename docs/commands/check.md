@@ -173,8 +173,9 @@ location otherwise, relative to the working directory, so run `ftl check` from t
 File names, keys and translations come from the project being checked, so the `terminal` and `github` formats print
 the control characters in them as escapes: an escape character is shown as `\u{1b}` instead of reaching the terminal
 or the job log. The same holds for the log messages of every command. `json` escapes them as JSON does. In the
-file names, locale names, keys and messages of the `terminal` format, the characters that set the direction of text,
-such as U+202E, are shown as escapes too; a suggested translation keeps them.
+file names, locale names, keys and messages of the `terminal` format, and in the log messages of every command, the
+characters that set the direction of text, such as U+202E, are shown as escapes too; a suggested translation keeps
+them.
 
 ## Reports
 

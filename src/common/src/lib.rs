@@ -19,4 +19,4 @@ pub use hash::{FastHashMap, FastHashSet};
 pub use ignore_marker::IgnoreMarker;
 pub use line_index::{LineIndex, line_column};
 pub use python_names::{PYTHON_KEYWORDS, is_python_identifier, is_python_keyword};
-pub use terminal::{terminal_safe, terminal_safe_block};
+pub use terminal::{terminal_safe, terminal_safe_block, terminal_safe_lines};

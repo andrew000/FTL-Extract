@@ -20,7 +20,7 @@ use check::{
     render_stats_terminal,
 };
 use clap::Parser;
-use common::terminal_safe_block;
+use common::{terminal_safe_block, terminal_safe_lines};
 use extractor::ftl::consts::{
     CommentsKeyModes, DEFAULT_CACHE_DIR, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME,
     DEFAULT_I18N_KEYS, DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
@@ -74,9 +74,11 @@ impl log::Log for TerminalSafeLogger {
 /// A log message as it is printed: control characters are written as `\u{…}`, so an escape
 /// sequence in a file name cannot clear the screen or recolor what follows, and the further
 /// lines of a message are indented, so a line break in a file name cannot start what looks like
-/// another message.
+/// another message. The characters that set the direction of text are written as `\u{…}` too:
+/// a log message quotes paths, keys and locale names, not translations, and in a name one of
+/// them can make it read as another.
 fn log_message(message: &str) -> String {
-    terminal_safe_block(message.trim_end_matches('\n')).replace('\n', "\n    ")
+    terminal_safe_lines(message.trim_end_matches('\n')).replace('\n', "\n    ")
 }
 
 /// A diff as it is printed on a terminal: the control characters of the files it shows are
@@ -869,6 +871,32 @@ mod tests {
             log_message("TOML parse error\n  |\n1 | x =\n  |\t^\n"),
             "TOML parse error\n      |\n    1 | x =\n      |\t^"
         );
+    }
+
+    #[test]
+    fn a_log_message_escapes_the_characters_that_set_the_direction_of_text() {
+        // `a` + right-to-left override + `lft.b` would show as `ab.tfl`.
+        assert_eq!(
+            log_message("Key `menu\u{2067}` in `locales/en/a\u{202e}lft.b` is not in code.\n"),
+            "Key `menu\\u{2067}` in `locales/en/a\\u{202e}lft.b` is not in code."
+        );
+        // Line breaks and tabs stay, and the further lines are indented, as before.
+        assert_eq!(
+            log_message("Failed\u{200f} to read\n\tlocales/\u{61c}ar\u{200e}"),
+            "Failed\\u{200f} to read\n    \tlocales/\\u{61c}ar\\u{200e}"
+        );
+        // Letters written right to left stay as they are.
+        assert_eq!(
+            log_message("Saved locales/ar/قائمة.ftl"),
+            "Saved locales/ar/قائمة.ftl"
+        );
+    }
+
+    #[test]
+    fn a_diff_on_a_terminal_keeps_the_characters_that_set_the_direction_of_text() {
+        // A diff shows translations, which hold them for a reason.
+        let diff = "+hello = שלום \u{2068}{ $name }\u{2069}\u{200f}\n";
+        assert_eq!(diff_for_terminal(diff), diff);
     }
 
     #[test]

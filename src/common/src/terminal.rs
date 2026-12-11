@@ -25,6 +25,16 @@ pub fn terminal_safe_block(text: &str) -> Cow<'_, str> {
     escape(text, |c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
+/// As [`terminal_safe`], but line breaks and tabs stay. For text of several lines that holds
+/// no translation: a log message is the tool's own English with paths, keys and locale names in
+/// it, and in those the characters that set the direction of text only make one name read as
+/// another.
+pub fn terminal_safe_lines(text: &str) -> Cow<'_, str> {
+    escape(text, |c| {
+        (c.is_control() && !matches!(c, '\n' | '\t')) || sets_text_direction(c)
+    })
+}
+
 /// The Unicode characters that only change the direction text is shown in (`Bidi_Control`):
 /// the Arabic letter mark, the left-to-right and right-to-left marks, and the embeddings,
 /// overrides and isolates with the characters that end them.
@@ -54,8 +64,48 @@ fn escape(text: &str, unsafe_char: impl Fn(char) -> bool) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{terminal_safe, terminal_safe_block};
+    use super::{terminal_safe, terminal_safe_block, terminal_safe_lines};
     use std::borrow::Cow;
+
+    const SETS_TEXT_DIRECTION: [char; 12] = [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+        '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+
+    #[test]
+    fn lines_escape_the_characters_that_set_the_direction_of_text() {
+        assert_eq!(
+            terminal_safe_lines("Failed to read a\u{202e}lft.b"),
+            "Failed to read a\\u{202e}lft.b"
+        );
+        for c in SETS_TEXT_DIRECTION {
+            let text = format!("key `menu{c}` in\n\tlocales/en");
+            assert_eq!(
+                terminal_safe_lines(&text),
+                format!("key `menu\\u{{{:x}}}` in\n\tlocales/en", c as u32),
+                "{:x}",
+                c as u32
+            );
+            // A block keeps it.
+            assert_eq!(terminal_safe_block(&text), text, "{:x}", c as u32);
+        }
+        // The characters next to them, and letters written right to left, stay.
+        for text in [
+            "menu\u{200b}\u{200c}\u{200d}\u{2029}\u{2065}\u{206a}.ftl",
+            "locales/ar/قائمة.ftl",
+            "עברית\nnext",
+        ] {
+            assert!(matches!(terminal_safe_lines(text), Cow::Borrowed(same) if same == text));
+        }
+    }
+
+    #[test]
+    fn lines_keep_line_breaks_and_tabs_and_escape_other_control_characters() {
+        assert_eq!(
+            terminal_safe_lines("one\n\ttwo\r\n\u{1b}[0m\u{9b}\u{200f}"),
+            "one\n\ttwo\\u{d}\n\\u{1b}[0m\\u{9b}\\u{200f}"
+        );
+    }
 
     #[test]
     fn plain_text_is_borrowed() {

@@ -19,6 +19,11 @@
   are worked out together, reading each message once, and the variables of a message are gathered only up to one
   more than the call passes, since past that the message differs from the call anyway. This was listed under "Known
   limitations" in `SECURITY.md`; it is removed from there.
+- Log messages kept the characters that set the direction of text (U+061C, U+200E, U+200F, U+202A–U+202E,
+  U+2066–U+2069), so a path, key or locale name quoted in the log could read as another: `a\u{202e}lft.b` shows
+  as `ab.tfl`. Every log message now prints them as `\u{…}`, as the paths and keys of `ftl check` already did.
+  Line breaks and tabs stay, and the further lines of a message are still indented. Suggested translations in
+  `ftl check` reports and diffs from `--diff` keep them, as Arabic and Hebrew text needs them.
 
 ### Breaking changes
 
@@ -44,6 +49,11 @@
 - `_path=".shown/menu.ftl"`, and `ftl rename --to .shown/menu.ftl`, were refused as a hidden directory even when the
   locale's `.gitignore` or `.ignore` has `!.shown/` and `ftl` reads that directory. Such a file is now written, also
   when `.shown` does not exist yet, and merged into on the next run.
+- `ftl stub` declared one class twice for keys whose parts are the same in PascalCase, such as `foo_bar-x` and
+  `fooBar-x` (`__FooBar`) or `foo-x` and `Foo-x` (`__Foo`). Type checkers took one of the two classes for both
+  attributes, so the keys under the other were reported as missing or with the wrong arguments; pyright also
+  reported `reportRedeclaration`. Now the second and further such classes in one class get a number, `__Foo_2`,
+  and each key keeps its own class.
 
 ### Performance
 

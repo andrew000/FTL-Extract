@@ -133,6 +133,49 @@ fn a_message_quoting_the_project_reaches_the_terminal_without_control_characters
 }
 
 #[test]
+fn the_log_escapes_the_characters_that_set_the_direction_of_text_a_suggestion_keeps_them() {
+    // A right-to-left override in the locales directory: `loc\u{202e}ales` would show as
+    // `locsela`. The log names the directory; the report suggests an Arabic translation that
+    // ends with a right-to-left mark, which it needs.
+    let temp = TempDir::new().unwrap();
+    let locales = temp.path().join("loc\u{202e}ales");
+    write(&locales.join("uk/_default.ftl"), "welcome = welcome\n");
+    write(
+        &locales.join("ar/_default.ftl"),
+        "welcome = مرحبا!\u{200f}\n",
+    );
+
+    let output = ftl(temp.path())
+        .args([
+            "check",
+            "loc\u{202e}ales",
+            "-l",
+            "uk",
+            "--check",
+            "untranslated",
+            "--suggest-from",
+            "ar",
+            "--fail-on",
+            "error",
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = stderr(&output);
+    let stdout = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}\n{stdout}");
+    assert!(
+        stderr.contains("Locales path: loc\\u{202e}ales"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains('\u{202e}'), "{stderr:?}");
+    assert!(
+        stdout.contains("  suggestion[ar]: welcome = مرحبا!\u{200f}\n"),
+        "{stdout:?}"
+    );
+}
+
+#[test]
 fn a_pyproject_that_does_not_parse_exits_1() {
     let output = run_with_config("[tool.ftl-extract.extract\n", &["extract"]);
     assert_exit(&output, 1, "Error loading config");

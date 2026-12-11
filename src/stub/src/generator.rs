@@ -209,12 +209,26 @@ fn format_literal_value(s: &str) -> String {
     format!("'{}'", escape_string_single_quotes(s))
 }
 
+/// `s` as the inside of a single-quoted Python string. Every control character is written as an
+/// escape: a NUL byte makes Python refuse the whole file, a form feed or a lone `\r` ends the
+/// line for it, and the rest would be invisible in the stub.
 fn escape_string_single_quotes(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut escaped = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\'' => escaped.push_str("\\'"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            // All of them are below U+0100, so two hex digits are enough.
+            c if c.is_control() => {
+                let _ = write!(escaped, "\\x{:02x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -280,6 +294,28 @@ mod tests {
             escape_string_single_quotes("Single'quote"),
             "Single\\'quote"
         );
+    }
+
+    #[test]
+    fn test_escape_string_writes_control_characters_as_hex() {
+        assert_eq!(
+            escape_string_single_quotes("nul\0 esc\u{1b}[31m ff\u{c} del\u{7f} c1\u{9b}"),
+            "nul\\x00 esc\\x1b[31m ff\\x0c del\\x7f c1\\x9b"
+        );
+        // Text that is not a control character stays as it is.
+        assert_eq!(
+            escape_string_single_quotes("Привіт, 世界 🌍 \u{a0}"),
+            "Привіт, 世界 🌍 \u{a0}"
+        );
+
+        let meta = Metadata {
+            args: vec![],
+            translation: "a\0b".to_string(),
+        };
+        let mut content = String::new();
+        generate_method("nul", &meta, &mut content, 1);
+        assert!(!content.contains('\0'), "{content:?}");
+        assert!(content.contains("Literal['a\\x00b']"), "{content}");
     }
 
     #[test]

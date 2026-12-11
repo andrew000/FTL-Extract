@@ -1,6 +1,6 @@
 use crate::parser::CheckLocaleCache;
 use common::{
-    FastHashMap, FastHashSet, FluentEntries, IgnoreMarker, VariableOptions, message_variables,
+    FastHashMap, FastHashSet, FluentEntries, IgnoreMarker, VariableOptions, variables_of_messages,
 };
 use fluent_syntax::ast::{Entry, Message, Term};
 use std::path::Path;
@@ -23,17 +23,29 @@ pub(super) struct LocaleMessages<'a> {
 }
 
 impl LocaleMessages<'_> {
-    /// The variables the message `key` needs, with the shared rules of
+    /// The variables each message of `keys` needs, with the shared rules of
     /// [`common::message_variables`], the same ones `ftl extract` uses. Unknown references are
-    /// left to the `references` check. Worked out only for the messages the code calls.
-    pub(super) fn message_kwargs(&self, key: &str) -> Option<FastHashSet<String>> {
+    /// left to the `references` check. A key the locale does not have is left out.
+    ///
+    /// Worked out only for the messages the code calls, and for all of them together: one key
+    /// at a time reads everything that key references again for every key, which is slow when
+    /// the code calls many messages of one long chain of references.
+    pub(super) fn kwargs_by_key<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> FastHashMap<&'k str, FastHashSet<String>> {
         let options = VariableOptions {
             // `i18n.key()` renders only the value of `key`, so a variable used only in one of
             // its own attributes is never read by that call.
             include_own_attributes: false,
         };
-        let message = self.messages.get(key)?;
-        Some(message_variables(self, message, options).variables)
+        let (keys, messages): (Vec<&str>, Vec<&Message<String>>) = keys
+            .into_iter()
+            .filter_map(|key| Some((key, *self.messages.get(key)?)))
+            .unzip();
+        keys.into_iter()
+            .zip(variables_of_messages(self, messages, options))
+            .collect()
     }
 }
 

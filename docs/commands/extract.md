@@ -33,7 +33,11 @@ New keys are appended to their file in alphabetical order. Keys already in a fil
 comments stay where they are.
 
 A message referenced by another message (`{ other-message }`) counts as used, even when Python code does not call it.
+That includes a reference from an attribute, such as `.title = { other-message }`, as in `ftl check --check stale`.
 A message that references a message or term that does not exist aborts the run.
+
+A `.ftl` file that starts with a byte order mark is read without it; when `ftl extract` rewrites the file, the mark
+is not written back. A file whose last entry is commented out does not end in an empty line.
 
 With `--comment-keys-mode warn`, nothing is commented out: unused keys and variable mismatches are reported as warnings
 instead. To exempt a single message, use an [ignore marker](../concepts/ignore-markers.md).
@@ -42,11 +46,17 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 
 `ftl extract` writes nothing when any of these happen:
 
-- A `.ftl` file has a syntax error. `ftl check --check syntax` shows the file, line and column.
+- A `.ftl` file has a syntax error. `ftl check --check syntax` shows the file, line and column. Placeables and call
+  arguments nested deeper than 100 levels are a syntax error too.
 - A Python file cannot be read or parsed. Keys used in that file would otherwise look unused and be commented out.
   Pass `--allow-parse-errors` to skip such files with a warning.
 - A `_path=` does not name a `.ftl` file inside the locale directory (`invalid-path`), or a key is not a Fluent
   identifier (`invalid-key`); see [File layout](../concepts/file-layout.md#choosing-a-file-with-_path).
+- A keyword argument is not a Fluent variable name (`invalid-kwarg`); see
+  [Variables and kwargs](../concepts/kwargs.md#names-that-are-not-fluent-variables).
+- A file to write exists but was not read, or two files to write, or their directories, differ only in the case of
+  their names; see
+  [File layout](../concepts/file-layout.md#files-ftl-extract-does-not-overwrite).
 - The same key is used with different `_path=` values, or with different keyword arguments. The error names both call
   sites:
 
@@ -58,7 +68,7 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 ## Options
 
 `-l`, `--language <CODE>`
-:   A locale to create or update. Repeat for several locales. Default: `en`.
+:   A locale to create or update. Repeat for several locales; a locale named twice is processed once. Default: `en`.
 
 `-k`, `--i18n-keys <NAME>`
 :   Names that start a translation call. Replaces the default list: `i18n`, `L`, `LazyProxy`, `LazyFilter`.
@@ -96,8 +106,12 @@ instead. To exempt a single message, use an [ignore marker](../concepts/ignore-m
 :   `comment` (default) comments out unused and mismatched messages; `warn` only reports them.
 
 `--line-endings <MODE>`
-:   Line endings of written files: `lf`, `cr` or `crlf`. With `default`, files are written with `\n` on every
-    platform; the line endings a file had before are not kept.
+:   Line endings of written files: `lf` or `crlf`. With `default`, files are written with `\n` on every
+    platform; the line endings a file had before are not kept. `cr` is no longer accepted: Fluent does not end a
+    line at a lone carriage return, so `ftl` could not read such a file back.
+
+A written file keeps the permissions it had; a new file gets the usual ones for a new file (`0666` less the umask on
+Linux and macOS).
 
 `--dry-run`
 :   Do everything except writing files. Each file that would change is listed, and the command exits with `1` when
@@ -147,6 +161,10 @@ command turns it off for a run. It reuses the keys found in a Python file while 
 unchanged. It is stored in `.ftl-extract-cache/extract-<version>-v<schema>.bin` next to `pyproject.toml`, or under
 the current directory when there is none. That directory gets a `.gitignore` of its own, so the cache is never
 committed. Files that fail to parse are never cached.
+
+The cache is neither read nor written through a link: when the cache directory or the cache file is a symlink (or
+a junction on Windows), or the cache file is not a regular file, the run goes on without the cache and logs why.
+A cache file that is damaged, cut short or larger than 128 MiB is ignored and the sources are read again.
 
 A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes and
 modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode` and

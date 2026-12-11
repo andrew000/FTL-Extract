@@ -17,7 +17,8 @@ LazyProxy("button-help", _path="buttons.ftl")     # en/buttons.ftl
 ```
 
 A `_path` without an extension is a directory, and the key goes to its default file. `./menu.ftl` is the same file as
-`menu.ftl`, and `pages//menu.ftl` the same as `pages/menu.ftl`. `_path` must be a string literal; it is
+`menu.ftl`, and `pages//menu.ftl` the same as `pages/menu.ftl`. Both `/` and `\` separate directories, on every
+platform: `pages\menu.ftl` is `menu.ftl` in `pages` on Linux too. `_path` must be a string literal; it is
 never treated as a Fluent variable.
 
 `_path` must stay inside the locale directory and name a `.ftl` file or a directory. `ftl extract` refuses, before it
@@ -25,11 +26,21 @@ writes anything, a `_path` that:
 
 - goes up with `..`, or is absolute (`/x.ftl`, `C:/x.ftl`);
 - contains `:`, a control character, or a name ending in `.` or a space;
-- has another extension than `.ftl`, such as `_path="notes.txt"`.
+- has another extension than `.ftl`, such as `_path="notes.txt"`;
+- is in a hidden directory, one whose name starts with `.`: `_path=".drafts/menu.ftl"`, or `_path=".drafts"`.
 
 ```
 - [invalid-path] Fluent key "x" has _path="../x.ftl", which goes up with `..`; it must name a .ftl file inside the locale directory (app/a.py:1:1)
 ```
+
+`ftl` [does not go into hidden directories](keys.md#which-ftl-files-are-read) when it reads a locale. A file written
+into one would be created once and never read again, so the next run could not merge into it:
+
+```
+- [invalid-path] Fluent key "x" has _path=".drafts/menu.ftl", which is in a hidden directory (a name starting with `.`), where `ftl` reads no files and could not merge into this one on the next run; it must name a .ftl file inside the locale directory (app/a.py:1:1)
+```
+
+A `.ftl` file whose own name starts with `.` is read like any other, so `_path=".menu.ftl"` is allowed.
 
 `ftl check` reports the same call as an `extraction` error. `ftl extract` also does not write through a symlink or
 junction inside the locale directory; the locale directory itself may be a link.
@@ -45,6 +56,48 @@ A key used with two different `_path` values aborts `ftl extract`:
 ```
 - [key-path-conflict] Fluent key x has different paths: a.ftl and b.ftl (app/b.py:1:1, app/b.py:2:1)
 ```
+
+## Files `ftl extract` does not overwrite
+
+`ftl extract` merges into the `.ftl` files it read, and creates the ones that do not exist. It refuses, before it
+writes anything, a file that exists but was not read:
+
+- a file a `.gitignore` or `.ignore` inside the locale directory excludes, by its name or by its directory;
+- on a disk that ignores case (Windows, macOS), a file spelled in another case: `_path="Menu.ftl"` next to an
+  existing `menu.ftl`.
+
+Written as a new file, it would lose every translation it holds.
+
+```
+wip.ftl: exists but is not one of the .ftl files `ftl` reads (hidden, ignored, or spelled in another case); refusing to overwrite it
+```
+
+Two files that differ only in the case of their names are refused on every platform when at least one of them is
+new, so the same project does not work on Linux and lose a file on Windows:
+
+```
+Menu.ftl and menu.ftl: differ only in case, which is one file on Windows and macOS; refusing to write them
+```
+
+Two such files that both exist already are left alone: a disk that holds both tells them apart.
+
+The directories of a new file are compared the same way, at every level. `_path="Pages/new.ftl"` is refused next to
+a directory `pages` of the locale, with or without `.ftl` files in it, and next to `_path="pages/b.ftl"` when
+neither directory exists yet: on Windows and macOS both would be one directory, and the next run would find the
+file under a name no call has.
+
+```
+Pages and pages: differ only in case, which is one directory on Windows and macOS; refusing to write into them
+```
+
+Only the outermost such directory of a path is named. Two directories that both exist already are left alone, and a
+file spelled as either goes into it; a third spelling is refused. A directory a `.gitignore` or `.ignore` excludes
+is not compared: `ftl` does not go into it, as it does not read the files in it, so `_path="Build/new.ftl"` next to
+an ignored `build` is a new file, created in `build` where the disk ignores case.
+
+[`ftl rename --to`](../commands/rename.md#when-it-refuses) follows the same rule for the file it would create.
+
+Use one spelling in every `_path=`, or move the keys with `ftl rename`.
 
 ## Keys are matched per file
 

@@ -59,7 +59,7 @@ ftl config sample --command check
 | `ignore-kwargs`            | list of strings | `[]`                   | `--ignore-kwargs`                |
 | `default-ftl-file`         | path            | `"_default.ftl"`       | `--default-ftl-file`             |
 | `comment-keys-mode`        | `"comment"`, `"warn"` | `"comment"`      | `--comment-keys-mode`            |
-| `line-endings`             | `"default"`, `"lf"`, `"cr"`, `"crlf"` | `"default"` | `--line-endings`         |
+| `line-endings`             | `"default"`, `"lf"`, `"crlf"` | `"default"`    | `--line-endings`                 |
 | `dry-run`                  | bool            | `false`                | `--dry-run`                      |
 | `cache-path`               | path            | `.ftl-extract-cache/` next to `pyproject.toml` | `--cache-path` |
 | `clear-cache`              | bool            | `false`                | `--clear-cache`                  |

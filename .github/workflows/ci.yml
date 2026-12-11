@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ "dev" ]
 
+# Nothing here writes to the repository: the token only has to read it.
+permissions:
+  contents: read
+
+# Actions are pinned to a commit, with the release it belongs to in the comment: a tag or a
+# branch can be moved to other code, a commit cannot.
 env:
   # Every built wheel runs `ftl --version` on each of these Python versions. Keep the list
   # in step with the `Programming Language :: Python :: 3.x` classifiers in pyproject.toml.
@@ -36,13 +42,13 @@ jobs:
           # - os: macos-15
           #   arch: arm64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
-          version: "latest"
+          version: "0.13.13"
           activate-environment: "true"
 
       - name: Prepare the project for linting and testing
@@ -65,7 +71,7 @@ jobs:
       # The default key ignores matrix values, hence the explicit per-entry key.
       - name: Rust cache
         if: runner.os != 'Linux' || (matrix.arch == 'x86_64' && matrix.libc == 'manylinux')
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.libc }}
           cache-targets: true
@@ -79,7 +85,9 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: matrix.os == 'ubuntu-latest' && matrix.arch == 'x86_64' && matrix.libc == 'manylinux'
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-llvm-cov
 
       - name: Test
         if: matrix.os == 'ubuntu-latest' && matrix.arch == 'x86_64' && matrix.libc == 'manylinux'
@@ -90,7 +98,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: matrix.os == 'ubuntu-latest' && matrix.arch == 'x86_64' && matrix.libc == 'manylinux'
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
@@ -136,7 +144,7 @@ jobs:
       # pile up.
       - name: Cache cibuildwheel target (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cibw-target
           key: cibw-target-${{ matrix.arch }}-${{ matrix.libc }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
@@ -186,7 +194,7 @@ jobs:
         run: uv build --sdist --out-dir wheelhouse
 
       - name: Store artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ftl_extract-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.libc }}-${{ github.run_id }}
           if-no-files-found: error

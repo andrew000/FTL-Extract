@@ -1,7 +1,7 @@
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap};
 use anyhow::{Context, Result, bail};
-use common::{FtlWalk, ftl_file_entries, ftl_files, line_column};
+use common::{FtlSyntaxError, FtlWalk, ftl_file_entries, ftl_files, parse_ftl, strip_bom};
 use fluent_syntax::ast::Entry;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,18 +130,12 @@ fn process_raw_ftl(
 }
 
 /// `Failed to parse FTL file <path>:<line>:<column>: <what>`, like `ftl check --check syntax`,
-/// for the first error; further errors are only counted. The file is read again for the
-/// position, which only happens on this error path.
-fn ftl_syntax_error(path: &Path, errors: &[fluent_syntax::parser::ParserError]) -> String {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let (line, column) = errors
+/// for the first error; further errors are only counted.
+fn ftl_syntax_error(path: &Path, errors: &[FtlSyntaxError]) -> String {
+    let (line, column, what) = errors
         .first()
-        .map(|error| line_column(&content, error.pos.start))
-        .unwrap_or((1, 1));
-    let what = errors
-        .first()
-        .map(|error| error.kind.to_string())
-        .unwrap_or_default();
+        .map(|error| (error.line, error.column, error.message.as_str()))
+        .unwrap_or((1, 1, ""));
     let more = match errors.len() {
         0 | 1 => String::new(),
         n => format!(" (and {} more)", n - 1),
@@ -153,12 +147,13 @@ fn ftl_syntax_error(path: &Path, errors: &[fluent_syntax::parser::ParserError]) 
 }
 
 /// Imports one `.ftl` file. Also returns the file's path relative to `locale_dir` and its
-/// content as read.
+/// content as read, less a byte order mark: the file is written back without one.
 fn import_from_ftl(path: &Path, locale_dir: &Path) -> Result<(FileImport, Arc<PathBuf>, String)> {
     let content = fs::read_to_string(path)
+        .map(strip_bom)
         .with_context(|| format!("Failed to read FTL file: {}", path.display()))?;
 
-    let resource = match fluent_syntax::parser::parse(content.clone()) {
+    let resource = match parse_ftl(&content) {
         Ok(resource) => resource,
         Err((_, errors)) => bail!(ftl_syntax_error(path, &errors)),
     };
@@ -695,6 +690,47 @@ JUNK!!!
             error.to_string(),
             format!(
                 "Failed to parse FTL file {}:3:3: Expected a token starting with \"}}\" (and 1 more)",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn test_import_from_ftl_reads_a_file_with_a_byte_order_mark() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("_bom.ftl");
+        std::fs::write(&path, "\u{feff}hello = Hello\nbye = Bye\n").unwrap();
+
+        let ((ftl_keys, ..), _, content) = super::import_from_ftl(&path, temp.path()).unwrap();
+
+        assert!(ftl_keys.contains_key("hello"));
+        assert!(ftl_keys.contains_key("bye"));
+        // The mark is not part of what the file is compared with and written back as.
+        assert_eq!(content, "hello = Hello\nbye = Bye\n");
+    }
+
+    #[test]
+    fn test_import_from_ftl_refuses_nesting_that_would_overflow_the_stack() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("_deep.ftl");
+        let depth = 10_000;
+        std::fs::write(
+            &path,
+            format!(
+                "ok = fine\ndeep = {}$x{}\n",
+                "{ ".repeat(depth),
+                " }".repeat(depth)
+            ),
+        )
+        .unwrap();
+
+        let error = super::import_from_ftl(&path, temp.path()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to parse FTL file {}:2:208: Placeables and call arguments are nested \
+                 deeper than 100 levels",
                 path.display()
             )
         );

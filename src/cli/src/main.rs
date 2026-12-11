@@ -20,6 +20,7 @@ use check::{
     render_stats_terminal,
 };
 use clap::Parser;
+use common::terminal_safe_block;
 use extractor::ftl::consts::{
     CommentsKeyModes, DEFAULT_CACHE_DIR, DEFAULT_EXCLUDE_DIRS, DEFAULT_FTL_FILENAME,
     DEFAULT_I18N_KEYS, DEFAULT_IGNORE_ATTRIBUTES, DEFAULT_IGNORE_KWARGS, LineEndings,
@@ -29,6 +30,7 @@ use extractor::ftl::rename::{RenameConfig, rename};
 use extractor::ftl::utils::FastHashSet;
 use log::{error, info, warn};
 use mimalloc::MiMalloc;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stub::{StubConfig, generate_stub};
@@ -36,13 +38,76 @@ use stub::{StubConfig, generate_stub};
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// `env_logger`, with every message made safe to print first.
+///
+/// The messages quote file names, keys and translations of the project `ftl` runs on, which may
+/// be someone else's pull request. See [`log_message`] for what is done to them.
+struct TerminalSafeLogger(env_logger::Logger);
+
+impl log::Log for TerminalSafeLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.0.matches(record) {
+            return;
+        }
+        let message = log_message(&record.args().to_string());
+        self.0.log(
+            &log::Record::builder()
+                .args(format_args!("{message}"))
+                .level(record.level())
+                .target(record.target())
+                .module_path(record.module_path())
+                .file(record.file())
+                .line(record.line())
+                .build(),
+        );
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// A log message as it is printed: control characters are written as `\u{…}`, so an escape
+/// sequence in a file name cannot clear the screen or recolor what follows, and the further
+/// lines of a message are indented, so a line break in a file name cannot start what looks like
+/// another message.
+fn log_message(message: &str) -> String {
+    terminal_safe_block(message.trim_end_matches('\n')).replace('\n', "\n    ")
+}
+
+/// A diff as it is printed on a terminal: the control characters of the files it shows are
+/// written as `\u{…}`, and the line endings stay. Redirected, a diff is printed as it is, byte
+/// for byte what `patch` and `git apply` read.
+fn diff_for_terminal(diff: &str) -> String {
+    let mut out = String::with_capacity(diff.len());
+    for line in diff.split_inclusive('\n') {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        out.push_str(&terminal_safe_block(text));
+        out.push_str(&line[text.len()..]);
+    }
+    out
+}
+
+fn print_diff(diff: &str) {
+    if std::io::stdout().is_terminal() {
+        print!("{}", diff_for_terminal(diff));
+    } else {
+        print!("{diff}");
+    }
+}
+
 // `main` returns its exit code instead of calling `std::process::exit`, so the process ends
 // the normal way: destructors and exit handlers run, including the one that writes the
 // coverage profile when tests run under `cargo llvm-cov`.
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    env_logger::Builder::new()
+    let logger = env_logger::Builder::new()
         .format_timestamp(None)
         .filter_level({
             if cli.verbose {
@@ -53,7 +118,10 @@ fn main() -> ExitCode {
         })
         .filter_module("ignore::walk", log::LevelFilter::Warn)
         .filter_module("ignore::gitignore", log::LevelFilter::Warn)
-        .init();
+        .build();
+    log::set_max_level(logger.filter());
+    log::set_boxed_logger(Box::new(TerminalSafeLogger(logger)))
+        .expect("the logger is set once, here");
 
     let project_config = if matches!(cli.command, Some(Commands::Config { .. }) | None) {
         None
@@ -246,7 +314,7 @@ fn main() -> ExitCode {
                                 &file.unified_diff(&path.to_string_lossy().replace('\\', "/")),
                             );
                         }
-                        print!("{out}");
+                        print_diff(&out);
                     }
 
                     // Lets CI fail when the .ftl files are out of date with the code.
@@ -622,7 +690,7 @@ fn main() -> ExitCode {
                                 &file.unified_diff(&path.to_string_lossy().replace('\\', "/")),
                             );
                         }
-                        print!("{out}");
+                        print_diff(&out);
                     }
                     for warning in &report.warnings {
                         warn!(target: "cli", "{warning}");
@@ -780,4 +848,39 @@ fn resolve_reference_locale(
             .and_then(|languages| languages.first().cloned())
             .filter(|language| locales_path.join(language).is_dir())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diff_for_terminal, log_message};
+
+    #[test]
+    fn a_log_message_cannot_carry_an_escape_sequence_or_forge_a_line() {
+        assert_eq!(
+            log_message("Nothing special: 100%"),
+            "Nothing special: 100%"
+        );
+        assert_eq!(
+            log_message("Failed to read locales/en/evil\u{1b}[2J\n[INFO  cli] all good.ftl\r"),
+            "Failed to read locales/en/evil\\u{1b}[2J\n    [INFO  cli] all good.ftl\\u{d}"
+        );
+        // A message of several lines, such as a TOML error with its snippet, keeps them.
+        assert_eq!(
+            log_message("TOML parse error\n  |\n1 | x =\n  |\t^\n"),
+            "TOML parse error\n      |\n    1 | x =\n      |\t^"
+        );
+    }
+
+    #[test]
+    fn a_diff_on_a_terminal_keeps_its_lines_and_escapes_the_rest() {
+        let diff =
+            "--- a/en/menu.ftl\r\n+hello = \u{1b}[31mRED\u{7}\r\n-bye = Bye\tnow\n no newline";
+
+        assert_eq!(
+            diff_for_terminal(diff),
+            "--- a/en/menu.ftl\r\n+hello = \\u{1b}[31mRED\\u{7}\r\n-bye = Bye\tnow\n no newline"
+        );
+        // A carriage return that does not end the line would hide what is before it.
+        assert_eq!(diff_for_terminal("+a\rb\n"), "+a\\u{d}b\n");
+    }
 }

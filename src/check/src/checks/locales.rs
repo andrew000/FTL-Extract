@@ -3,7 +3,9 @@
 
 use crate::parser::{CachedLocaleFile, CheckLocaleCache};
 use crate::types::{CheckResult, Diagnostic, DiagnosticKind, SourceLocation};
-use common::{FastHashMap, FluentEntries, IgnoreMarker, VariableOptions, message_variables};
+use common::{
+    FastHashMap, FastHashSet, FluentEntries, IgnoreMarker, VariableOptions, variables_of_messages,
+};
 use fluent_syntax::ast::{Entry, Message, Term};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -153,11 +155,13 @@ pub fn check_variables_with_cache(cache: &CheckLocaleCache, reference: &str) -> 
         include_own_attributes: true,
     };
     let reference_entries = LocaleEntries::new(cache, reference);
+    let reference_variables = locale_variables(cache, reference, &reference_entries, options);
     let reference_files = files_by_path(cache, reference);
     let mut diagnostics = Vec::new();
 
     for locale in compared_locales(cache, reference) {
         let entries = LocaleEntries::new(cache, locale);
+        let locale_variables = locale_variables(cache, locale, &entries, options);
         for (path, file) in files_by_path(cache, locale) {
             let Some(reference_file) = reference_files.get(&path) else {
                 continue;
@@ -185,9 +189,8 @@ pub fn check_variables_with_cache(cache: &CheckLocaleCache, reference: &str) -> 
                     continue;
                 }
 
-                let variables = message_variables(&entries, message, options).variables;
-                let expected =
-                    message_variables(&reference_entries, reference_message, options).variables;
+                let variables = &locale_variables[&std::ptr::from_ref(message)];
+                let expected = &reference_variables[&std::ptr::from_ref(*reference_message)];
                 if variables == expected {
                     continue;
                 }
@@ -225,6 +228,34 @@ pub fn check_variables_with_cache(cache: &CheckLocaleCache, reference: &str) -> 
         checked_kinds: vec![DiagnosticKind::Variables],
         diagnostics,
     }
+}
+
+/// The variables of every message of `locale`, by the message itself rather than by its key:
+/// a key defined twice has two messages.
+///
+/// They are worked out together. One message at a time reads, for each of them, everything it
+/// references, which for messages that reference one another in a chain is the square of the
+/// locale.
+fn locale_variables(
+    cache: &CheckLocaleCache,
+    locale: &str,
+    entries: &LocaleEntries<'_>,
+    options: VariableOptions,
+) -> FastHashMap<*const Message<String>, FastHashSet<String>> {
+    let messages: Vec<&Message<String>> = cache
+        .files(locale)
+        .flat_map(|file| &file.entries)
+        .filter_map(|located| match &located.entry {
+            Entry::Message(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    let variables = variables_of_messages(entries, messages.iter().copied(), options);
+    messages
+        .into_iter()
+        .map(std::ptr::from_ref)
+        .zip(variables)
+        .collect()
 }
 
 /// The checked locales other than `reference`.
@@ -525,5 +556,48 @@ mod tests {
         assert!(result.diagnostics[0].unused_kwargs.is_empty());
         assert!(result.diagnostics[1].missing_kwargs.is_empty());
         assert_eq!(result.diagnostics[1].unused_kwargs, ["extra"]);
+    }
+
+    #[test]
+    fn variables_of_a_key_defined_twice_are_those_of_its_first_definition() {
+        let (_temp, cache) = cache(&[
+            ("en", "_default.ftl", "hello = { $a }\nuse = { hello }\n"),
+            (
+                "uk",
+                "_default.ftl",
+                "hello = { $a }\nhello = { $b }\nuse = { hello }\n",
+            ),
+        ]);
+
+        assert!(
+            check_variables_with_cache(&cache, "en")
+                .diagnostics
+                .is_empty()
+        );
+    }
+
+    /// Each message references the next one, so each needs the variable of the last. Working
+    /// them out one message at a time reads the rest of the chain for every message.
+    #[test]
+    fn variables_of_a_long_chain_of_references_take_no_longer_than_the_chain() {
+        const LENGTH: usize = 50_000;
+        let chain = |variable: &str| {
+            let mut content: String = (0..LENGTH)
+                .map(|index| format!("k{index} = {{ k{} }}\n", index + 1))
+                .collect();
+            content.push_str(&format!("k{LENGTH} = {{ ${variable} }}\n"));
+            content
+        };
+        let (_temp, cache) = cache(&[
+            ("en", "_default.ftl", &chain("name")),
+            ("uk", "_default.ftl", &chain("user")),
+        ]);
+
+        let result = check_variables_with_cache(&cache, "en");
+
+        assert_eq!(result.diagnostics.len(), LENGTH + 1);
+        assert!(result.diagnostics.iter().all(|diagnostic| {
+            diagnostic.missing_kwargs == ["name"] && diagnostic.unused_kwargs == ["user"]
+        }));
     }
 }

@@ -14,7 +14,9 @@ use crate::ftl::ftl_importer::{
 use crate::ftl::ftl_path;
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
-use crate::ftl::process::kwargs_extractor::{extract_kwargs_without, simple_message_variables};
+use crate::ftl::process::kwargs_extractor::{
+    extend_with_attribute_dependencies, extract_kwargs_without, simple_message_variables,
+};
 use crate::ftl::process::serializer::generate_ftl;
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet, FtlFileDiff};
 use anyhow::{Result, bail};
@@ -56,8 +58,13 @@ pub struct ExtractConfig {
     pub leak_memory: bool,
 }
 
-pub fn extract(config: ExtractConfig) -> Result<ExtractionStatistics> {
+pub fn extract(mut config: ExtractConfig) -> Result<ExtractionStatistics> {
     let mut statistics = ExtractionStatistics::new();
+
+    // A language named twice, `-l en -l en`, is one language: processed twice it would be
+    // counted twice and its files written by two threads at once.
+    let mut seen = FastHashSet::default();
+    config.languages.retain(|lang| seen.insert(lang.clone()));
 
     // Statistics for each language
     for lang in &config.languages {
@@ -303,7 +310,7 @@ fn log_kwargs_unknown(in_code_fluent_keys: &FastHashMap<String, FluentKey>) {
 ///
 /// A key found in code is a message of `{ $kwarg }` placeables and nothing that references
 /// another entry, so this is a walk over its few elements, cheaper than looking it up.
-fn code_args(fluent_key: &FluentKey) -> Option<SmallVec<&str, 8>> {
+fn code_args(fluent_key: &FluentKey) -> Option<SmallVec<[&str; 8]>> {
     if fluent_key.kwargs_unknown.is_some() {
         return None;
     }
@@ -321,7 +328,7 @@ fn code_args(fluent_key: &FluentKey) -> Option<SmallVec<&str, 8>> {
 /// `**kwargs`: such an entry is still walked for its references but is never a mismatch.
 fn stored_kwargs_match(
     stored_key: &FluentKey,
-    code_args: Option<&SmallVec<&str, 8>>,
+    code_args: Option<&SmallVec<[&str; 8]>>,
     stored_terms: &FastHashMap<String, FluentKey>,
     stored_fluent_keys: &FastHashMap<String, FluentKey>,
     removed: &FastHashSet<&str>,
@@ -484,6 +491,7 @@ fn load_extraction_cache(config: &ExtractConfig) -> Option<(PathBuf, CacheFile)>
         |_| error!(target: "extractor::ftl", "Loading the cache failed; running without it."),
     )
     .ok()
+    .flatten()
 }
 
 /// Stops the run when a locale defines a name more than once, so that no locale is written
@@ -564,8 +572,11 @@ fn process_language(
     // Compare Key Kwargs
     let mut depend_keys: FastHashSet<String> = FastHashSet::default();
     let mut kwargs_mismatches: Vec<&str> = Vec::new();
+    // The stored messages the code uses where they are stored.
+    let mut used_stored: Vec<&str> = Vec::with_capacity(same_path.len());
 
     for (key, fluent_key, stored_key) in same_path {
+        used_stored.push(key);
         // Checked for every key: this is what records the messages the stored message
         // references, so they are not treated as stale. A call with `**kwargs` can pass any
         // variable, so such a key is never a mismatch.
@@ -635,6 +646,25 @@ fn process_language(
         .into_iter()
         .map(|(key, _)| key.clone())
         .collect();
+
+    // What a kept message references from an attribute is in use too, as `ftl check` sees it.
+    // The walks above follow a message the way formatting it does, without its own attributes,
+    // because those do not count for its variables.
+    let reached: Vec<&str> = depend_keys
+        .iter()
+        .filter_map(|key| stored_fluent_keys.get_key_value(key.as_str()))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    extend_with_attribute_dependencies(
+        used_stored
+            .into_iter()
+            .chain(kept_unnamed.iter().map(String::as_str))
+            .chain(reached),
+        &stored_terms,
+        &stored_fluent_keys,
+        &replaced,
+        &mut depend_keys,
+    );
 
     // Replaced keys and obsolete keys (stored but neither in code nor needed) are moved out to
     // be commented.
@@ -737,25 +767,45 @@ fn write_results(
     // Every target is checked before any file is written, `--dry-run` included, so a bad one
     // leaves the locale as it was.
     // Keys from the extraction cache skip the matcher, so their names are checked here too.
+    let case_collisions = ftl_path::locale_case_collisions(
+        lang_dir,
+        sorted_fluent_keys
+            .keys()
+            .map(|path| (path.as_path(), originals.contains_key(path.as_ref()))),
+    )?;
     let mut unsafe_paths = sorted_fluent_keys
         .iter()
         .flat_map(|(path, keys)| {
-            let path_error = ftl_path::check_write_path(lang_dir, path).err();
+            let was_read = originals.contains_key(path.as_ref());
+            let path_error = ftl_path::check_write_path(lang_dir, path, was_read)
+                .and_then(|()| ftl_path::check_unread_target(lang_dir, path, was_read))
+                .err();
             let key_errors = keys
                 .iter()
-                .filter(|key| {
-                    matches!(key.entry.as_ref(), FluentEntry::Message(_))
-                        && !ftl_path::is_fluent_identifier(&key.key)
-                })
-                .map(move |key| {
-                    format!(
-                        "{}: refusing to write the key {:?}",
+                .filter(|key| matches!(key.entry.as_ref(), FluentEntry::Message(_)))
+                .filter_map(move |key| {
+                    if !ftl_path::is_fluent_identifier(&key.key) {
+                        return Some(format!(
+                            "{}: refusing to write the key {:?}",
+                            path.display(),
+                            key.key
+                        ));
+                    }
+                    // Only a key from the code or the cache can have such a variable; one read
+                    // from a `.ftl` file went through the parser.
+                    let variables = simple_message_variables(key)?;
+                    let invalid = variables
+                        .iter()
+                        .find(|name| !ftl_path::is_fluent_identifier(name))?;
+                    Some(format!(
+                        "{}: refusing to write the variable {invalid:?} of the key {:?}",
                         path.display(),
                         key.key
-                    )
+                    ))
                 });
             path_error.into_iter().chain(key_errors)
         })
+        .chain(case_collisions)
         .collect::<Vec<_>>();
     if !unsafe_paths.is_empty() {
         unsafe_paths.sort_unstable();
@@ -854,10 +904,8 @@ pub(crate) fn normalize_line_endings(s: String, line_endings: &LineEndings) -> S
     match line_endings {
         LineEndings::Default => s,
         LineEndings::LF if memchr::memchr(b'\r', bytes).is_none() => s,
-        LineEndings::CR if memchr::memchr(b'\n', bytes).is_none() => s,
         LineEndings::CRLF if is_crlf_only(bytes) => s,
         LineEndings::LF => convert_line_endings(&s, "\n", true),
-        LineEndings::CR => convert_line_endings(&s, "\r", true),
         LineEndings::CRLF => convert_line_endings(&s, "\r\n", false),
     }
 }
@@ -1728,8 +1776,6 @@ i18n.get("nested", _path="pages/main.ftl")
             normalize_line_endings("a\r\nb\rc\n".to_string(), &LineEndings::LF),
             "a\nb\nc\n"
         );
-        let cr = normalize_line_endings("a\r\nb\n".to_string(), &LineEndings::CR);
-        assert_eq!(cr.as_bytes(), b"a\rb\r");
         assert_eq!(
             normalize_line_endings("a\rb\n".to_string(), &LineEndings::CRLF),
             "ab\r\n"
@@ -1758,11 +1804,6 @@ i18n.get("nested", _path="pages/main.ftl")
                 normalize_line_endings(s.clone(), &LineEndings::LF),
                 s.replace("\r\n", "\n").replace('\r', "\n"),
                 "LF {input:?}"
-            );
-            assert_eq!(
-                normalize_line_endings(s.clone(), &LineEndings::CR),
-                s.replace("\r\n", "\r").replace('\n', "\r"),
-                "CR {input:?}"
             );
             assert_eq!(
                 normalize_line_endings(s.clone(), &LineEndings::CRLF),
@@ -1914,27 +1955,27 @@ i18n.get("nested", _path="pages/main.ftl")
         let cases: [(&str, &str); 6] = [
             (
                 "hello = Hello\n\nold-rules =\n    Rule one.\n    Rule two.\n    Rule three.\n",
-                "hello = Hello\n\n# old-rules =\n#     Rule one.\n#     Rule two.\n#     Rule three.\n\n",
+                "hello = Hello\n\n# old-rules =\n#     Rule one.\n#     Rule two.\n#     Rule three.\n",
             ),
             (
                 "hello = Hello\n\nitems =\n    { $n ->\n        [one] One item\n       *[other] { $n } items\n    }\n",
-                "hello = Hello\n\n# items =\n#     { $n ->\n#         [one] One item\n#        *[other] { $n } items\n#     }\n\n",
+                "hello = Hello\n\n# items =\n#     { $n ->\n#         [one] One item\n#        *[other] { $n } items\n#     }\n",
             ),
             (
                 "hello = Hello\n\nbtn = Click\n    .title = Tooltip\n",
-                "hello = Hello\n\n# btn = Click\n#     .title = Tooltip\n\n",
+                "hello = Hello\n\n# btn = Click\n#     .title = Tooltip\n",
             ),
             (
                 "hello = Hello\n\n# Shown while the status is unknown\nstatus-ok = OK\n",
-                "hello = Hello\n\n# # Shown while the status is unknown\n# status-ok = OK\n\n",
+                "hello = Hello\n\n# # Shown while the status is unknown\n# status-ok = OK\n",
             ),
             (
                 "hello = Hello\n\nold-rules =\n    Правило перше.\n    Правило друге.\n",
-                "hello = Hello\n\n# old-rules =\n#     Правило перше.\n#     Правило друге.\n\n",
+                "hello = Hello\n\n# old-rules =\n#     Правило перше.\n#     Правило друге.\n",
             ),
             (
                 "hello = Hello\n\n# Shown on the legacy screen\nlegacy = Legacy text\n",
-                "hello = Hello\n\n# # Shown on the legacy screen\n# legacy = Legacy text\n\n",
+                "hello = Hello\n\n# # Shown on the legacy screen\n# legacy = Legacy text\n",
             ),
         ];
 
@@ -2165,7 +2206,7 @@ i18n.get("nested", _path="pages/main.ftl")
         assert_eq!(stats.ftl_keys_updated["en"], 0);
         assert_eq!(
             output,
-            "hello = Hello\n\n# # ftl-extract: ignore kwargs\n# old = Old\n\n"
+            "hello = Hello\n\n# # ftl-extract: ignore kwargs\n# old = Old\n"
         );
     }
 
@@ -2195,7 +2236,7 @@ i18n.get("nested", _path="pages/main.ftl")
         assert_eq!(stats.ftl_keys_commented["en"], 1);
         assert_eq!(
             output,
-            "hello = Hello\n\n# # ftl-extract: ignore untranslated\n# old = Old\n\n"
+            "hello = Hello\n\n# # ftl-extract: ignore untranslated\n# old = Old\n"
         );
     }
 
@@ -2251,10 +2292,11 @@ i18n.get("nested", _path="pages/main.ftl")
 
         assert_eq!(stats.ftl_keys_commented["en"], 1);
         // The serializer separates a standalone comment from what follows it with a blank line
-        // and puts one before every comment entry, hence two between the two comments.
+        // and puts one before every comment entry, hence two between the two comments. The file
+        // does not end in one: nothing follows the last comment.
         assert_eq!(
             output,
-            "hello = Hello\n\n# ftl-extract: ignore stale\n\n\n# status-ok = OK\n\n"
+            "hello = Hello\n\n# ftl-extract: ignore stale\n\n\n# status-ok = OK\n"
         );
     }
 
@@ -2473,6 +2515,509 @@ i18n.get("nested", _path="pages/main.ftl")
         assert!(error.contains("[invalid-key]"), "{error}");
         assert_eq!(fs::read_to_string(default_path).unwrap(), "hello = Hello\n");
         drop(temp);
+    }
+
+    #[test]
+    fn test_extract_does_not_overwrite_a_file_it_did_not_read() {
+        // Files named in `.gitignore`, one of them by its directory: the walk skips them, so
+        // their content is not merged, and writing them would leave only the key the code names.
+        for (path, ignore_rule) in [("wip.ftl", "wip.ftl\n"), ("build/menu.ftl", "build/\n")] {
+            let (temp, code_path, locales_path) = traversal_fixture(&format!(
+                "i18n.get(\"hello\")\ni18n.get(\"new-key\")\ni18n.get(\"draft\", _path=\"{path}\")\n"
+            ));
+            let en = locales_path.join("en");
+            let target = en.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let translation = "draft = A carefully written translation\nother = Another one\n";
+            fs::write(&target, translation).unwrap();
+            fs::write(en.join(".gitignore"), ignore_rule).unwrap();
+
+            for dry_run in [true, false] {
+                let mut cfg = config(code_path.clone(), locales_path.clone());
+                cfg.dry_run = dry_run;
+                let error = extract(cfg).unwrap_err().to_string();
+                assert!(error.contains("refusing to overwrite it"), "{error}");
+                assert!(error.contains("none of its files were written"), "{error}");
+            }
+            assert_eq!(fs::read_to_string(&target).unwrap(), translation);
+            assert_eq!(
+                fs::read_to_string(en.join(DEFAULT_FTL_FILENAME)).unwrap(),
+                "hello = Hello\n"
+            );
+            drop(temp);
+        }
+    }
+
+    /// The walk for `.ftl` files does not go into a hidden directory, so a file created there
+    /// would be one the next run finds and has not read. The call is refused on the first run
+    /// already, whether or not the directory or the file exists.
+    #[test]
+    fn test_extract_refuses_a_path_in_a_hidden_directory_on_the_first_run() {
+        for path in [
+            ".drafts",
+            ".drafts/menu.ftl",
+            "pages/.drafts/menu.ftl",
+            "pages\\\\.drafts",
+        ] {
+            for existing in [None, Some("draft = A carefully written translation\n")] {
+                let (temp, code_path, locales_path) = traversal_fixture(&format!(
+                    "i18n.get(\"hello\")\ni18n.get(\"new-key\")\n\
+                     i18n.get(\"draft\", _path=\"{path}\")\n"
+                ));
+                let target = locales_path.join("en/.drafts/menu.ftl");
+                if let Some(translation) = existing {
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(&target, translation).unwrap();
+                }
+                let before = entries_under(temp.path());
+
+                // The first run, and the one after it.
+                for dry_run in [true, false, false] {
+                    let mut cfg = config(code_path.clone(), locales_path.clone());
+                    cfg.dry_run = dry_run;
+                    let error = extract(cfg).unwrap_err().to_string();
+                    assert!(error.contains("[invalid-path]"), "{path}: {error}");
+                    assert!(
+                        error.contains("is in a hidden directory"),
+                        "{path}: {error}"
+                    );
+                    assert!(error.contains("no .ftl files were written"), "{error}");
+                    assert_eq!(entries_under(temp.path()), before, "{path}");
+                }
+            }
+        }
+    }
+
+    /// A `.ftl` file whose own name starts with `.` is read like any other, so the key goes
+    /// into it and is found there on the next run.
+    #[test]
+    fn test_extract_writes_a_file_whose_name_starts_with_a_dot() {
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"draft\", _path=\".drafts.ftl\")\n");
+        let target = locales_path.join("en").join(".drafts.ftl");
+
+        extract(config(code_path.clone(), locales_path.clone())).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "draft = draft\n");
+
+        fs::write(&target, "draft = Translated\n").unwrap();
+        let stats = extract(config(code_path, locales_path)).unwrap();
+        assert!(stats.ftl_files_changed.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "draft = Translated\n");
+        drop(temp);
+    }
+
+    #[test]
+    fn test_write_refuses_a_new_file_in_a_hidden_directory() {
+        // A path from the extraction cache does not go through the matcher.
+        for (path, was_read) in [(".drafts/menu.ftl", false), (".shown/menu.ftl", true)] {
+            let temp = TempDir::new().unwrap();
+            let lang_dir = temp.path().join("en");
+            fs::create_dir_all(&lang_dir).unwrap();
+            let cfg = config(temp.path().join("code"), temp.path().to_path_buf());
+            let mut statistics = ExtractionStatistics::new();
+            statistics.init_lang("en");
+
+            let path = Arc::new(PathBuf::from(path));
+            let key = FluentKey::new(
+                Arc::new(PathBuf::from("app.py")),
+                "draft".to_string(),
+                FluentEntry::Message(crate::ftl::matcher::code_message(
+                    "draft".to_string(),
+                    Vec::new(),
+                )),
+                path.clone(),
+                None,
+            );
+            // One that was read is in a directory a `.gitignore` asks for with `!.shown/`.
+            let mut originals = Originals::default();
+            if was_read {
+                originals.insert(path.clone(), String::new());
+            }
+
+            let result = write_results(
+                FastHashMap::default(),
+                FastHashMap::from_iter([("draft".to_string(), key)]),
+                FastHashMap::default(),
+                FastHashMap::default(),
+                Vec::new(),
+                &originals,
+                &lang_dir,
+                &cfg,
+                &mut statistics,
+                "en",
+            );
+
+            if was_read {
+                result.unwrap();
+                assert!(lang_dir.join(path.as_ref()).exists());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("refusing to create a file in a hidden directory"),
+                    "{error}"
+                );
+                assert!(files_under(temp.path()).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_refuses_files_that_differ_only_in_case() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"menu\", _path=\"menu.ftl\")\n\
+             i18n.get(\"title\", _path=\"Menu.ftl\")\n",
+        );
+        let en = locales_path.join("en");
+        fs::write(en.join("menu.ftl"), "menu = Menu\n").unwrap();
+        let before = files_under(temp.path());
+
+        let error = extract(config(code_path, locales_path))
+            .unwrap_err()
+            .to_string();
+
+        // Where names ignore case `Menu.ftl` is `menu.ftl`, which exists; elsewhere it is new.
+        assert!(
+            error.contains("differ only in case") || error.contains("refusing to overwrite it"),
+            "{error}"
+        );
+        assert!(error.contains("none of its files were written"), "{error}");
+        assert_eq!(files_under(temp.path()), before);
+        assert_eq!(
+            fs::read_to_string(en.join("menu.ftl")).unwrap(),
+            "menu = Menu\n"
+        );
+    }
+
+    /// Every file and directory under `dir` by its path relative to it, with `/`, as the disk
+    /// spells it; a file with its content.
+    fn entries_under(dir: &Path) -> std::collections::BTreeMap<String, Option<String>> {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(&current).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(dir).unwrap();
+                let name = relative.to_string_lossy().replace('\\', "/");
+                if path.is_dir() {
+                    entries.insert(name, None);
+                    pending.push(path);
+                } else {
+                    entries.insert(name, Some(fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        entries
+    }
+
+    /// The error of an `extract` that has to refuse the files of `en`, with `/` in its paths,
+    /// after checking that it left every file and directory as it was, with `dry_run` too.
+    fn refused_for_en(temp: &TempDir, code_path: &Path, locales_path: &Path) -> String {
+        let before = entries_under(temp.path());
+        let mut error = String::new();
+        for dry_run in [true, false] {
+            let mut cfg = config(code_path.to_path_buf(), locales_path.to_path_buf());
+            cfg.dry_run = dry_run;
+            error = extract(cfg).unwrap_err().to_string().replace('\\', "/");
+            assert!(error.contains("none of its files were written"), "{error}");
+            assert_eq!(entries_under(temp.path()), before, "{error}");
+        }
+        error
+    }
+
+    const ONE_DIRECTORY: &str = ": differ only in case, which is one directory on Windows and \
+                                 macOS; refusing to write into them";
+
+    /// Where names ignore case `Pages/new.ftl` would be written into `pages`, and the next run
+    /// would find it there under a name no call has and refuse. So the first run refuses
+    /// already, on every disk.
+    #[test]
+    fn test_extract_refuses_a_directory_that_differs_only_in_case_on_the_first_run() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"menu\", _path=\"pages/menu.ftl\")\n\
+             i18n.get(\"new\", _path=\"Pages/new.ftl\")\n",
+        );
+        let en = locales_path.join("en");
+        fs::create_dir_all(en.join("pages")).unwrap();
+        fs::write(en.join("pages").join("menu.ftl"), "menu = Menu\n").unwrap();
+
+        // The first run, and the one after it.
+        for _ in 0..2 {
+            let error = refused_for_en(&temp, &code_path, &locales_path);
+            assert!(
+                error.contains(&format!("- Pages and pages{ONE_DIRECTORY}")),
+                "{error}"
+            );
+            // The files themselves are two files, and nothing is there to overwrite.
+            assert!(!error.contains("one file"), "{error}");
+            assert!(!error.contains("refusing to overwrite"), "{error}");
+        }
+
+        // Spelled as the directory is, the file goes into it.
+        fs::write(
+            code_path.join("app.py"),
+            "i18n.get(\"hello\")\ni18n.get(\"menu\", _path=\"pages/menu.ftl\")\n\
+             i18n.get(\"new\", _path=\"pages/new.ftl\")\n",
+        )
+        .unwrap();
+        extract(config(code_path.clone(), locales_path.clone())).unwrap();
+        assert_eq!(
+            fs::read_to_string(en.join("pages").join("new.ftl")).unwrap(),
+            "new = new\n"
+        );
+        assert!(
+            extract(config(code_path, locales_path))
+                .unwrap()
+                .ftl_files_changed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_extract_refuses_a_directory_that_differs_only_in_case_from_one_without_ftl_files() {
+        // The walk for `.ftl` files goes into `pages`, although it finds none there:
+        // `ftl rename --to` leaves such a directory behind.
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"new\", _path=\"Pages/new.ftl\")\n");
+        fs::create_dir_all(locales_path.join("en").join("pages")).unwrap();
+
+        let error = refused_for_en(&temp, &code_path, &locales_path);
+
+        assert!(
+            error.contains(&format!("- Pages and pages{ONE_DIRECTORY}")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_extract_refuses_two_new_directories_that_differ_only_in_case() {
+        // No directory is there yet: where names ignore case, both files would go into
+        // whichever is created first.
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"a\", _path=\"Pages/a.ftl\")\n\
+             i18n.get(\"b\", _path=\"pages/b.ftl\")\n",
+        );
+
+        let error = refused_for_en(&temp, &code_path, &locales_path);
+
+        assert!(
+            error.contains(&format!("- Pages and pages{ONE_DIRECTORY}")),
+            "{error}"
+        );
+        assert!(!locales_path.join("en").join("pages").exists());
+    }
+
+    #[test]
+    fn test_extract_compares_the_directories_of_a_path_at_every_level() {
+        for (existing, new, names) in [
+            ("a/pages", "a/Pages/x.ftl", "a/Pages and a/pages"),
+            ("a/pages", "A/pages/x.ftl", "A and a"),
+            ("a/b/deep", "a/b/Deep/x.ftl", "a/b/Deep and a/b/deep"),
+            ("a/b/deep", "a/B/deep/more/x.ftl", "a/B and a/b"),
+        ] {
+            let (temp, code_path, locales_path) = traversal_fixture(&format!(
+                "i18n.get(\"hello\")\ni18n.get(\"menu\", _path=\"{existing}/menu.ftl\")\n\
+                 i18n.get(\"x\", _path=\"{new}\")\n"
+            ));
+            let existing = locales_path.join("en").join(existing);
+            fs::create_dir_all(&existing).unwrap();
+            fs::write(existing.join("menu.ftl"), "menu = Menu\n").unwrap();
+
+            let error = refused_for_en(&temp, &code_path, &locales_path);
+
+            assert!(
+                error.contains(&format!("- {names}{ONE_DIRECTORY}")),
+                "{new}: {error}"
+            );
+        }
+    }
+
+    /// Two directories that differ only in case can exist where the disk tells them apart, and
+    /// a project that has them goes on working: each is a directory that is there.
+    #[test]
+    fn test_extract_writes_into_either_of_two_directories_that_already_differ_only_in_case() {
+        let (temp, code_path, locales_path) = traversal_fixture(
+            "i18n.get(\"hello\")\ni18n.get(\"menu\", _path=\"pages/menu.ftl\")\n\
+             i18n.get(\"main\", _path=\"Pages/main.ftl\")\n\
+             i18n.get(\"a\", _path=\"pages/a.ftl\")\ni18n.get(\"b\", _path=\"Pages/deep/b.ftl\")\n",
+        );
+        let en = locales_path.join("en");
+        if ftl_path::names_ignore_case(&en) {
+            eprintln!(
+                "skipped: test_extract_writes_into_either_of_two_directories_that_already_differ_only_in_case \
+                 needs `pages` and `Pages` side by side, and in {} they are one directory",
+                en.display()
+            );
+            return;
+        }
+        fs::create_dir_all(en.join("pages")).unwrap();
+        fs::create_dir_all(en.join("Pages")).unwrap();
+        fs::write(en.join("pages").join("menu.ftl"), "menu = Menu\n").unwrap();
+        fs::write(en.join("Pages").join("main.ftl"), "main = Main\n").unwrap();
+
+        extract(config(code_path.clone(), locales_path.clone())).unwrap();
+
+        let read = |path: &str| fs::read_to_string(en.join(path)).unwrap();
+        assert_eq!(read("pages/a.ftl"), "a = a\n");
+        assert_eq!(read("Pages/deep/b.ftl"), "b = b\n");
+        assert_eq!(read("pages/menu.ftl"), "menu = Menu\n");
+        assert_eq!(read("Pages/main.ftl"), "main = Main\n");
+        assert!(!en.join("Pages").join("a.ftl").exists());
+
+        // A third spelling would be a new directory.
+        let mut code = fs::read_to_string(code_path.join("app.py")).unwrap();
+        code.push_str("i18n.get(\"c\", _path=\"PAGES/c.ftl\")\n");
+        fs::write(code_path.join("app.py"), code).unwrap();
+        let error = refused_for_en(&temp, &code_path, &locales_path);
+        assert!(
+            error.contains(&format!("- PAGES and Pages and pages{ONE_DIRECTORY}")),
+            "{error}"
+        );
+    }
+
+    /// An ignored directory is not one of those the walk goes into, so its name is not
+    /// compared, as the names of the files in it are not: `Build/new.ftl` is a new file next to
+    /// `build`, or in it where names ignore case. Nothing that exists is written over either
+    /// way. A hidden directory cannot be named by `_path=` at all.
+    #[test]
+    fn test_extract_does_not_compare_directories_it_does_not_read() {
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"new\", _path=\"Build/new.ftl\")\n");
+        let en = locales_path.join("en");
+        fs::create_dir_all(en.join("build")).unwrap();
+        fs::write(en.join("build").join("kept.ftl"), "kept = Kept\n").unwrap();
+        fs::write(en.join(".gitignore"), "build/\n").unwrap();
+
+        extract(config(code_path, locales_path)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(en.join("Build/new.ftl")).unwrap(),
+            "new = new\n"
+        );
+        assert_eq!(
+            fs::read_to_string(en.join("build").join("kept.ftl")).unwrap(),
+            "kept = Kept\n"
+        );
+        drop(temp);
+    }
+
+    #[test]
+    fn test_extract_writes_nothing_for_a_keyword_argument_that_is_not_a_variable() {
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"count\", _count=1)\n");
+        let default_path = locales_path.join("en").join(DEFAULT_FTL_FILENAME);
+
+        let error = extract(config(code_path, locales_path))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("[invalid-kwarg]"), "{error}");
+        assert!(error.contains("no .ftl files were written"), "{error}");
+        assert_eq!(fs::read_to_string(default_path).unwrap(), "hello = Hello\n");
+        drop(temp);
+    }
+
+    #[test]
+    fn test_write_refuses_a_variable_that_is_not_an_identifier() {
+        // A key from the extraction cache does not go through the matcher.
+        let temp = TempDir::new().unwrap();
+        let lang_dir = temp.path().join("en");
+        fs::create_dir_all(&lang_dir).unwrap();
+        let cfg = config(temp.path().join("code"), temp.path().to_path_buf());
+        let mut statistics = ExtractionStatistics::new();
+        statistics.init_lang("en");
+
+        let path = Arc::new(PathBuf::from(DEFAULT_FTL_FILENAME));
+        let key = FluentKey::new(
+            Arc::new(PathBuf::from("app.py")),
+            "count".to_string(),
+            FluentEntry::Message(crate::ftl::matcher::code_message(
+                "count".to_string(),
+                vec!["ok".to_string(), "_count".to_string()],
+            )),
+            path,
+            None,
+        );
+        let added = FastHashMap::from_iter([("count".to_string(), key)]);
+
+        let error = write_results(
+            FastHashMap::default(),
+            added,
+            FastHashMap::default(),
+            FastHashMap::default(),
+            Vec::new(),
+            &Originals::default(),
+            &lang_dir,
+            &cfg,
+            &mut statistics,
+            "en",
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("refusing to write the variable \"_count\" of the key \"count\""),
+            "{error}"
+        );
+        assert!(files_under(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn test_extract_keeps_a_message_referenced_only_from_an_attribute() {
+        // `tooltip` is used through `btn.title`, which `ftl check --check stale` counts; were it
+        // commented out, `btn` would reference a message that is gone.
+        assert_extract_leaves_unchanged(
+            "i18n.get(\"btn\")\n",
+            "btn = Button\n    .title = { tooltip }\n    .label = { -brand(case: \"x\") }\ntooltip = Tip { deeper.hint }\ndeeper = Deeper\n    .hint = { last }\nlast = Last\n-brand = Brand { from-term }\nfrom-term = From a term\n",
+        );
+
+        // An attribute adds nothing to the variables the code has to pass.
+        assert_extract_leaves_unchanged(
+            "i18n.get(\"btn\")\n",
+            "btn = Button\n    .title = { $name }\n",
+        );
+
+        // What nothing references is still commented out.
+        let (stats, output, _temp) = extract_fixture(
+            "i18n.get(\"btn\")\n",
+            "btn = Button\n    .title = { tooltip }\ntooltip = Tip\nunused = Unused\n",
+        );
+        assert_eq!(stats.ftl_keys_commented["en"], 1);
+        assert!(uncommented(&output, "tooltip = Tip"), "{output}");
+        assert!(output.contains("# unused = Unused"), "{output}");
+    }
+
+    #[test]
+    fn test_extract_processes_a_language_named_twice_once() {
+        let (temp, code_path, locales_path) =
+            traversal_fixture("i18n.get(\"hello\")\ni18n.get(\"new-key\")\n");
+        let mut cfg = config(code_path, locales_path.clone());
+        cfg.languages = vec!["en".to_string(), "en".to_string()];
+
+        let stats = extract(cfg).unwrap();
+
+        assert_eq!(stats.ftl_keys_added["en"], 1);
+        assert_eq!(stats.ftl_files_changed.len(), 1);
+        assert_eq!(
+            fs::read_to_string(locales_path.join("en").join(DEFAULT_FTL_FILENAME)).unwrap(),
+            "hello = Hello\nnew-key = new-key\n"
+        );
+        drop(temp);
+    }
+
+    #[test]
+    fn test_extract_reads_a_file_with_a_byte_order_mark() {
+        // Unchanged: the file stays as it is, mark included.
+        let with_mark = "\u{feff}hello = Hello\n";
+        let (stats, output, _temp) = extract_fixture("i18n.get(\"hello\")\n", with_mark);
+        assert_eq!(stats.ftl_keys_commented["en"], 0);
+        assert_eq!(stats.ftl_keys_added["en"], 0);
+        assert_eq!(output, with_mark);
+
+        // Rewritten: without the mark, which Fluent does not allow.
+        let (stats, output, _temp) =
+            extract_fixture("i18n.get(\"hello\")\ni18n.get(\"bye\")\n", with_mark);
+        assert_eq!(stats.ftl_keys_added["en"], 1);
+        assert_eq!(output, "hello = Hello\nbye = bye\n");
     }
 
     #[test]

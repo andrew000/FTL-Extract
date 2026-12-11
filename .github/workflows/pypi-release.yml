@@ -93,13 +93,17 @@ jobs:
             arch: x86_64
     steps:
       # Builds the pushed tag, or the ref a manual run was started on.
-      - uses: actions/checkout@v7
+      #
+      # This job may write to the repository and its output goes to PyPI, so every action in
+      # it is pinned to a commit, with the release it belongs to in the comment: a tag or a
+      # branch can be moved to other code, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
-          version: "latest"
+          version: "0.13.13"
           activate-environment: "true"
 
       - name: Prepare the project for linting and testing
@@ -117,15 +121,9 @@ jobs:
           rustup default stable
           rustc --version
 
-      # On Linux, cibuildwheel compiles inside the manylinux/musllinux container, so the
-      # host cargo cache is never used there. The default key ignores matrix values, hence
-      # the explicit per-entry key.
-      - name: Rust cache
-        if: runner.os != 'Linux'
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.os }}-${{ matrix.arch }}
-          cache-targets: true
+      # No cargo cache here, unlike in CI: a restored `target` would become part of what is
+      # uploaded to PyPI, and any earlier run that could write the cache would have a say in
+      # it. A release is built from the sources alone.
 
       - name: Build and fix wheels (Windows)
         if: runner.os == 'Windows' && matrix.arch == 'AMD64'
@@ -234,4 +232,4 @@ jobs:
           ls -lah dist
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

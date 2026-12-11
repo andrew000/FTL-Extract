@@ -12,6 +12,19 @@ welcome = Welcome, { $name }!
 
 `_path` and the names in [ignore-kwargs](../configuration.md#toolftl-extractextract) are not variables.
 
+## Names that are not Fluent variables
+
+A Fluent variable is a Latin letter followed by Latin letters, digits, `-` and `_`. Python allows more: `_name` and
+`ім_я` are keyword arguments, and neither can be written as `{ $… }`. Such a call is an `invalid-kwarg` error, and
+`ftl extract` writes nothing:
+
+```
+- [invalid-kwarg] Fluent key "welcome" is called with the keyword argument "_name", which is not a valid Fluent variable name: it must start with a Latin letter and hold only Latin letters, digits, `-` and `_`; rename it, or list it in `ignore-kwargs` if it is not a variable of the message (app/a.py:1:1)
+```
+
+`ftl check` reports the same call as an `extraction` error. If the argument is not meant to be a variable, add its
+name to [ignore-kwargs](../configuration.md#toolftl-extractextract).
+
 ## When code and translation disagree
 
 If a message uses different variables than the code passes, the translation would fail or show the wrong text at

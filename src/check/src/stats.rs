@@ -131,10 +131,12 @@ pub fn render_stats_terminal(stats: &[LocaleStats], reference: Option<&str>) -> 
     let rows = stats
         .iter()
         .map(|item| {
+            // A locale is the name of a directory, which may hold anything a file name can.
+            let name = common::terminal_safe(&item.locale);
             let locale = if reference == Some(item.locale.as_str()) {
-                format!("{} (reference)", item.locale)
+                format!("{name} (reference)")
             } else {
-                item.locale.clone()
+                name.into_owned()
             };
             [
                 locale,

@@ -6,13 +6,14 @@ use crate::ftl::diagnostics::{
     CodeLocation, ExtractionDiagnostic, ExtractionDiagnosticKind, KeyPattern,
 };
 use crate::ftl::ftl_path;
+use crate::ftl::python_source::{Nested, Nesting, descend, nested_visits};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use common::{IgnoreMarker, LineIndex};
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +256,8 @@ pub(crate) struct I18nMatcher<'a> {
     site_key: Option<&'a str>,
     /// The calls that name `site_key`, in source order.
     pub(crate) sites: Vec<KeySite>,
+    /// How deep the walk is in the syntax tree.
+    pub(crate) nesting: Nesting,
 }
 
 /// How a call names its key, with the source ranges `ftl rename` replaces.
@@ -343,6 +346,12 @@ fn key_argument(expr: &ruff_python_ast::ExprCall) -> Option<KeyArgument> {
     Some(KeyArgument::Pattern(pattern))
 }
 
+impl Nested for I18nMatcher<'_> {
+    fn nesting(&mut self) -> &mut Nesting {
+        &mut self.nesting
+    }
+}
+
 impl<'a> SourceOrderVisitor<'a> for I18nMatcher<'a> {
     #[inline]
     fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
@@ -366,8 +375,14 @@ impl<'a> SourceOrderVisitor<'a> for I18nMatcher<'a> {
             }
         }
 
-        ruff_python_ast::visitor::source_order::walk_expr(self, expr);
+        // Every level goes through `descend`, here and in `nested_visits!`: the code may nest
+        // deeper than the stack is.
+        descend(self, |matcher| {
+            ruff_python_ast::visitor::source_order::walk_expr(matcher, expr);
+        });
     }
+
+    nested_visits!();
 }
 
 impl<'a> I18nMatcher<'a> {
@@ -394,6 +409,7 @@ impl<'a> I18nMatcher<'a> {
             patterns: Vec::new(),
             site_key: None,
             sites: Vec::new(),
+            nesting: Nesting::default(),
         }
     }
 
@@ -467,7 +483,7 @@ impl<'a> I18nMatcher<'a> {
     }
     #[inline]
     fn process_attribute_call(&mut self, expr: &'a ruff_python_ast::ExprCall) {
-        let mut attrs: SmallVec<&str, 8> = SmallVec::new();
+        let mut attrs: SmallVec<[&str; 8]> = SmallVec::new();
         let mut current_expr = expr.func.as_ref();
 
         while let Some(attribute_expr) = current_expr.as_attribute_expr() {
@@ -488,7 +504,7 @@ impl<'a> I18nMatcher<'a> {
         &mut self,
         expr: &ruff_python_ast::ExprCall,
         attr: &ruff_python_ast::ExprName,
-        mut attrs: SmallVec<&str, 8>,
+        mut attrs: SmallVec<[&str; 8]>,
     ) {
         if self.i18n_keys.contains(attr.id.as_str()) {
             self.process_i18n_key_call(expr, attrs);
@@ -507,7 +523,7 @@ impl<'a> I18nMatcher<'a> {
     fn process_i18n_key_call(
         &mut self,
         expr: &ruff_python_ast::ExprCall,
-        attrs: SmallVec<&str, 8>,
+        attrs: SmallVec<[&str; 8]>,
     ) {
         match &attrs[..] {
             // `self.i18n("key")` with `self` as a prefix: the prefix step removed the only
@@ -574,9 +590,13 @@ impl<'a> I18nMatcher<'a> {
 
         // Only the names: `./menu.ftl` and `menu.ftl` must be the same file, or `extract` would
         // write it twice, once as each. `..` and absolute paths are refused below.
-        let mut path = Path::new(raw_path)
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
+        //
+        // `/` and `\` both separate directories, on every platform, as they do for the checks
+        // below: `pages\menu.ftl` is the file `menu.ftl` in `pages` on Linux too, not a file
+        // with a backslash in its name.
+        let mut path = raw_path
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty() && *segment != ".")
             .collect::<PathBuf>();
         if path.extension().is_none() {
             path.push(self.default_ftl_file.as_ref());
@@ -603,7 +623,7 @@ impl<'a> I18nMatcher<'a> {
         &mut self,
         expr: &ruff_python_ast::ExprCall,
         last: &str,
-        attrs: SmallVec<&str, 8>,
+        attrs: SmallVec<[&str; 8]>,
     ) {
         if self.ignore_attributes.contains(last) {
             return;
@@ -692,6 +712,30 @@ impl<'a> I18nMatcher<'a> {
         let Some(path) = self.call_ftl_path(expr, &key) else {
             return;
         };
+        // A keyword argument becomes the variable `{ $name }` of the message. Python allows
+        // names Fluent does not, `_count` or `имя`, and the message written for one would not
+        // parse.
+        let invalid_kwarg = expr.arguments.keywords.iter().find_map(|kw| {
+            let name = kw.arg.as_ref()?.as_str();
+            (name != consts::PATH_LITERAL
+                && !self.ignore_kwargs.contains(name)
+                && !ftl_path::is_fluent_identifier(name))
+            .then_some(name)
+        });
+        if let Some(name) = invalid_kwarg {
+            self.diagnostics.push(ExtractionDiagnostic {
+                kind: ExtractionDiagnosticKind::InvalidKwarg,
+                key: Some(key.clone()),
+                message: format!(
+                    "Fluent key {key:?} is called with the keyword argument {name:?}, which is \
+                     not a valid Fluent variable name: it must start with a Latin letter and \
+                     hold only Latin letters, digits, `-` and `_`; rename it, or list it in \
+                     `ignore-kwargs` if it is not a variable of the message"
+                ),
+                locations: vec![self.code_location(expr)],
+            });
+            return;
+        }
         let new_fluent_key = self.create_fluent_key(expr, key, path);
 
         // One lookup: most keys are new, and for those the name is copied either way.
@@ -1018,12 +1062,84 @@ mod tests {
     }
 
     #[test]
+    fn test_keyword_arguments_that_are_not_fluent_variables_are_refused() {
+        for (source, name) in [
+            ("i18n.get(\"hello\", _count=1)\n", "_count"),
+            ("i18n.get(\"hello\", имя=\"x\")\n", "имя"),
+            ("i18n.hello(name=1, _x=2)\n", "_x"),
+            ("i18n(\"hello\", __=2)\n", "__"),
+        ] {
+            let (keys, diagnostics) = run(source);
+            assert!(keys.is_empty(), "{source}: {keys:?}");
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].kind, ExtractionDiagnosticKind::InvalidKwarg);
+            assert_eq!(diagnostics[0].key.as_deref(), Some("hello"));
+            assert!(
+                diagnostics[0].message.contains(&format!("{name:?}")),
+                "{}",
+                diagnostics[0].message
+            );
+        }
+
+        // Names Fluent accepts, `_path`, and `**kwargs` are fine.
+        let (keys, diagnostics) = run(
+            "i18n.get(\"a\", count=1, user_name=2, Name3=3, _path=\"menu.ftl\")\ni18n.get(\"b\", **values)\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn test_an_ignored_keyword_argument_may_have_any_name() {
+        let ignore_kwargs = FastHashSet::from_iter(["_count".to_string()]);
+        let source = "i18n.get(\"hello\", _count=1, name=2)\n";
+        let module = ruff_python_parser::parse_module(source).unwrap();
+        let mut matcher = I18nMatcher::new(
+            PathBuf::from("app.py"),
+            source,
+            PathBuf::from("_default.ftl"),
+            &I18N,
+            &EMPTY,
+            &EMPTY,
+            &ignore_kwargs,
+        );
+        matcher.visit_body(module.suite());
+
+        assert!(matcher.diagnostics.is_empty(), "{:?}", matcher.diagnostics);
+        assert_eq!(kwargs_from_key(&matcher.fluent_keys["hello"]), ["name"]);
+    }
+
+    #[test]
     fn test_paths_inside_the_locale_are_kept() {
         let (keys, diagnostics) =
             run("i18n.get(\"a\", _path=\"pages/main.ftl\")\ni18n.get(\"b\", _path=\"pages\")\n");
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(*keys["a"].path, PathBuf::from("pages/main.ftl"));
         assert_eq!(*keys["b"].path, PathBuf::from("pages").join("_default.ftl"));
+    }
+
+    #[test]
+    fn test_a_backslash_separates_directories_on_every_platform() {
+        // On Linux `Path` takes `pages\main.ftl` for one name, which would be written as a file
+        // with a backslash in its name, next to the `pages/main.ftl` the same code gets on
+        // Windows.
+        let (keys, diagnostics) = run(concat!(
+            "i18n.get(\"a\", _path=\"pages\\\\main.ftl\")\n",
+            "i18n.get(\"b\", _path=\"pages\\\\admin\")\n",
+            "i18n.get(\"c\", _path=\".\\\\pages//main.ftl\")\n",
+        ));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let names = |key: &str| {
+            keys[key]
+                .path
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("a"), ["pages", "main.ftl"]);
+        assert_eq!(names("b"), ["pages", "admin", "_default.ftl"]);
+        assert_eq!(names("c"), ["pages", "main.ftl"]);
     }
 
     /// The patterns of the f-string keys in `source`, with their files.

@@ -115,7 +115,9 @@ The code path can also be a single file.
 
 ## Which `.ftl` files are read
 
-`ftl extract` and `ftl check` read every `.ftl` file under a locale directory, except hidden files and directories
-and those ignored by a `.gitignore` or `.ignore` file inside that locale directory. Ignore files above the locale directory are
-not read; when a directory has both, `.gitignore` wins. `ftl stub` reads every `.ftl` file under its path, hidden and ignored
-ones included.
+`ftl extract` and `ftl check` read every `.ftl` file under a locale directory, except those in hidden directories
+(names starting with `.`, and on Windows those with the hidden attribute) and those ignored by a `.gitignore` or
+`.ignore` file inside that locale directory. A `.ftl` file whose own name starts with `.` is read like any other.
+Ignore files above the locale directory are not read; when a directory has both, `.gitignore` wins, and a rule such
+as `!.shown/` makes `ftl` go into that hidden directory. Symbolic links are not followed. `ftl stub` reads every
+`.ftl` file under its path, in hidden and ignored directories too.

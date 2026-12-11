@@ -2,7 +2,9 @@ use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::{Result, bail};
 use common::{FluentEntries, UnknownReference, VariableOptions, message_variables, term_variables};
-use fluent_syntax::ast::{Expression, InlineExpression, Message, PatternElement, Term};
+use fluent_syntax::ast::{
+    CallArguments, Expression, InlineExpression, Message, Pattern, PatternElement, Term,
+};
 use smallvec::SmallVec;
 
 /// Collects the variables (`{ $name }`) a Fluent entry needs from the code that formats it,
@@ -88,11 +90,11 @@ pub(crate) fn extract_kwargs_without(
 /// Such a message references nothing, so this is exactly what [`extract_kwargs`] would collect,
 /// without its traversal state and without copying the names. Every key found in code has this
 /// shape, and so do most stored messages.
-pub(crate) fn simple_message_variables(key: &FluentKey) -> Option<SmallVec<&str, 8>> {
+pub(crate) fn simple_message_variables(key: &FluentKey) -> Option<SmallVec<[&str; 8]>> {
     let FluentEntry::Message(message) = key.entry.as_ref() else {
         return None;
     };
-    let mut names: SmallVec<&str, 8> = SmallVec::new();
+    let mut names: SmallVec<[&str; 8]> = SmallVec::new();
     let Some(pattern) = message.value.as_ref() else {
         return Some(names);
     };
@@ -110,6 +112,151 @@ pub(crate) fn simple_message_variables(key: &FluentKey) -> Option<SmallVec<&str,
         }
     }
     Some(names)
+}
+
+/// Adds to `depend_keys` every message that can be reached from the messages named in `roots`
+/// through references in values and in attributes, of messages and of terms alike.
+///
+/// [`extract_kwargs`] follows a message the way formatting it does, which leaves out its own
+/// attributes: right for its variables, but a message only an attribute references, as in
+/// `btn = Button` with `.title = { tooltip }`, is still in use. `ftl check --check stale`
+/// counts it as used, and this walks the same graph, so `extract` does not comment out what
+/// `check` then reports as a missing reference.
+///
+/// Messages in `removed` are treated as absent, and a reference to something that does not
+/// exist is skipped: reporting it is not this function's part.
+pub(crate) fn extend_with_attribute_dependencies<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
+    terms: &'a FastHashMap<String, FluentKey>,
+    all_fluent_keys: &'a FastHashMap<String, FluentKey>,
+    removed: &FastHashSet<&str>,
+    depend_keys: &mut FastHashSet<String>,
+) {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Node<'a> {
+        Message(&'a str),
+        Term(&'a str),
+    }
+
+    // An explicit stack: a chain of references can be as long as the locale has messages.
+    let mut pending: Vec<Node<'a>> = roots.into_iter().map(Node::Message).collect();
+    let mut visited: FastHashSet<Node<'a>> = pending.iter().copied().collect();
+    let mut references = Vec::new();
+
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Message(name) => {
+                if removed.contains(name) {
+                    continue;
+                }
+                let Some(FluentEntry::Message(message)) =
+                    all_fluent_keys.get(name).map(|key| key.entry.as_ref())
+                else {
+                    continue;
+                };
+                if let Some(pattern) = &message.value {
+                    collect_references(pattern, &mut references);
+                }
+                for attribute in &message.attributes {
+                    collect_references(&attribute.value, &mut references);
+                }
+            }
+            Node::Term(name) => {
+                let Some(FluentEntry::Term(term)) = terms.get(name).map(|key| key.entry.as_ref())
+                else {
+                    continue;
+                };
+                collect_references(&term.value, &mut references);
+                for attribute in &term.attributes {
+                    collect_references(&attribute.value, &mut references);
+                }
+            }
+        }
+
+        for reference in references.drain(..) {
+            let node = match reference {
+                Reference::Message(name) => {
+                    if !depend_keys.contains(name) {
+                        depend_keys.insert(name.to_string());
+                    }
+                    Node::Message(name)
+                }
+                Reference::Term(name) => Node::Term(name),
+            };
+            if visited.insert(node) {
+                pending.push(node);
+            }
+        }
+    }
+}
+
+/// A message or term a pattern references.
+enum Reference<'a> {
+    Message(&'a str),
+    Term(&'a str),
+}
+
+/// Lists the references of `pattern`, wherever they are: in a placeable, a selector, a variant
+/// or the arguments of a call. Only as deep as the pattern nests, which the parser limits.
+fn collect_references<'a>(pattern: &'a Pattern<String>, references: &mut Vec<Reference<'a>>) {
+    for element in &pattern.elements {
+        if let PatternElement::Placeable { expression } = element {
+            collect_expression_references(expression, references);
+        }
+    }
+}
+
+fn collect_expression_references<'a>(
+    expression: &'a Expression<String>,
+    references: &mut Vec<Reference<'a>>,
+) {
+    match expression {
+        Expression::Inline(inline) => collect_inline_references(inline, references),
+        Expression::Select { selector, variants } => {
+            collect_inline_references(selector, references);
+            for variant in variants {
+                collect_references(&variant.value, references);
+            }
+        }
+    }
+}
+
+fn collect_inline_references<'a>(
+    inline: &'a InlineExpression<String>,
+    references: &mut Vec<Reference<'a>>,
+) {
+    match inline {
+        InlineExpression::MessageReference { id, .. } => {
+            references.push(Reference::Message(id.name.as_str()));
+        }
+        InlineExpression::TermReference { id, arguments, .. } => {
+            references.push(Reference::Term(id.name.as_str()));
+            if let Some(arguments) = arguments {
+                collect_argument_references(arguments, references);
+            }
+        }
+        InlineExpression::FunctionReference { arguments, .. } => {
+            collect_argument_references(arguments, references);
+        }
+        InlineExpression::Placeable { expression } => {
+            collect_expression_references(expression, references);
+        }
+        InlineExpression::StringLiteral { .. }
+        | InlineExpression::NumberLiteral { .. }
+        | InlineExpression::VariableReference { .. } => {}
+    }
+}
+
+fn collect_argument_references<'a>(
+    arguments: &'a CallArguments<String>,
+    references: &mut Vec<Reference<'a>>,
+) {
+    for positional in &arguments.positional {
+        collect_inline_references(positional, references);
+    }
+    for named in &arguments.named {
+        collect_inline_references(&named.value, references);
+    }
 }
 
 /// The stored keys of one locale, seen as a lookup for the collector.

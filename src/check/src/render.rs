@@ -1,4 +1,5 @@
 use crate::types::{CheckResult, Diagnostic, DiagnosticKind, Severity};
+use common::{terminal_safe, terminal_safe_block};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -87,8 +88,11 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
     };
     let mut out = format!("FTL check {verdict}: {problem_count} {noun}\n");
 
+    // Everything below that comes from the project (locale and file names, keys, translations,
+    // and the messages that quote them) is printed through `terminal_safe`: an escape sequence
+    // or a line break in it must not reach the terminal or forge a line of the report.
     for (locale, diagnostics) in by_locale {
-        let _ = writeln!(out, "\nLocale: {locale}");
+        let _ = writeln!(out, "\nLocale: {}", terminal_safe(locale));
         for diagnostic in diagnostics {
             out.push('\n');
             let _ = writeln!(
@@ -96,7 +100,7 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
                 "{}[{}]: {}",
                 diagnostic.severity.as_str(),
                 diagnostic.kind.as_str(),
-                diagnostic.message
+                terminal_safe(&diagnostic.message)
             );
             if let Some(location) = &diagnostic.ftl_location {
                 let column = location
@@ -107,12 +111,12 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
                     let _ = writeln!(
                         out,
                         "  file: {}:{}{}",
-                        location.path.display(),
+                        safe_path(&location.path),
                         line,
                         column
                     );
                 } else {
-                    let _ = writeln!(out, "  file: {}", location.path.display());
+                    let _ = writeln!(out, "  file: {}", safe_path(&location.path));
                 }
             }
             // An extraction conflict between several call sites names all of them in its
@@ -129,20 +133,23 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
                     let _ = writeln!(
                         out,
                         "  code: {}:{}{}",
-                        location.path.display(),
+                        safe_path(&location.path),
                         line,
                         column
                     );
                 } else {
-                    let _ = writeln!(out, "  code: {}", location.path.display());
+                    let _ = writeln!(out, "  code: {}", safe_path(&location.path));
                 }
             }
             for suggestion in &diagnostic.suggestions {
                 let key = diagnostic.key.as_deref().unwrap_or("");
+                // A translation of several lines stays several lines.
                 let _ = writeln!(
                     out,
                     "  suggestion[{}]: {} = {}",
-                    suggestion.locale, key, suggestion.value
+                    terminal_safe(&suggestion.locale),
+                    terminal_safe(key),
+                    terminal_safe_block(&suggestion.value)
                 );
             }
             let (missing_label, unused_label) = kwargs_labels(diagnostic.kind);
@@ -150,14 +157,14 @@ pub fn render_check_terminal(result: &CheckResult) -> String {
                 let _ = writeln!(
                     out,
                     "  {missing_label}: {}",
-                    diagnostic.missing_kwargs.join(", ")
+                    terminal_safe(&diagnostic.missing_kwargs.join(", "))
                 );
             }
             if !diagnostic.unused_kwargs.is_empty() {
                 let _ = writeln!(
                     out,
                     "  {unused_label}: {}",
-                    diagnostic.unused_kwargs.join(", ")
+                    terminal_safe(&diagnostic.unused_kwargs.join(", "))
                 );
             }
         }
@@ -276,11 +283,19 @@ fn github_path(path: &Path, cwd: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// A path as the terminal report prints it, on one line whatever the file is called.
+fn safe_path(path: &Path) -> String {
+    terminal_safe(&path.display().to_string()).into_owned()
+}
+
 fn escape_github_data(value: &str) -> String {
-    value
+    let escaped = value
         .replace('%', "%25")
         .replace('\r', "%0D")
-        .replace('\n', "%0A")
+        .replace('\n', "%0A");
+    // The line breaks are encoded above; the other control characters, such as the escape
+    // character in a file name, would reach the job log as they are.
+    terminal_safe_block(&escaped).into_owned()
 }
 
 fn escape_github_property(value: &str) -> String {
@@ -396,6 +411,80 @@ mod tests {
         assert!(rendered.contains("suggestion[en]: welcome = Welcome"));
         assert!(rendered.contains("syntax: passed"));
         assert!(rendered.contains("untranslated: failed"));
+    }
+
+    /// A report whose every project-supplied part carries an escape sequence and a line break.
+    fn hostile() -> CheckResult {
+        let mut result = result();
+        let diagnostic = &mut result.diagnostics[0];
+        diagnostic.locale = Some("uk\u{1b}[2J".to_string());
+        diagnostic.message = "key `welcome` is untranslated\nerror[forged]: \u{1b}[31m".to_string();
+        diagnostic.ftl_location = Some(SourceLocation {
+            path: PathBuf::from("uk/evil\u{1b}[2J\nname.ftl"),
+            line: Some(1),
+            column: None,
+        });
+        diagnostic.code_location = Some(SourceLocation {
+            path: PathBuf::from("code/\u{1b}[1mapp.py"),
+            line: Some(2),
+            column: Some(3),
+        });
+        diagnostic.suggestions = vec![TranslationSuggestion {
+            locale: "en".to_string(),
+            value: "Hello \u{1b}[31mRED\nsecond line\u{7}".to_string(),
+        }];
+        diagnostic.missing_kwargs = vec!["na\u{1b}me".to_string()];
+        result
+    }
+
+    #[test]
+    fn test_render_terminal_escapes_control_characters_from_the_project() {
+        let rendered = render_check_terminal(&hostile());
+
+        assert!(
+            !rendered.contains(|c: char| c.is_control() && c != '\n'),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("Locale: uk\\u{1b}[2J\n"), "{rendered}");
+        // The message and the file name stay on their lines.
+        assert!(
+            rendered.contains(
+                "error[untranslated]: key `welcome` is untranslated\\u{a}error[forged]: \\u{1b}[31m\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  file: uk/evil\\u{1b}[2J\\u{a}name.ftl:1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  code: code/\\u{1b}[1mapp.py:2:3\n"),
+            "{rendered}"
+        );
+        // A translation of several lines keeps its line breaks, and nothing else.
+        assert!(
+            rendered
+                .contains("  suggestion[en]: welcome = Hello \\u{1b}[31mRED\nsecond line\\u{7}\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("na\\u{1b}me"), "{rendered}");
+    }
+
+    #[test]
+    fn test_render_github_escapes_control_characters_from_the_project() {
+        let rendered =
+            render_check_github(&hostile(), &PathBuf::from("locales"), &PathBuf::from("."));
+
+        assert!(
+            !rendered.contains(|c: char| c.is_control() && c != '\n'),
+            "{rendered:?}"
+        );
+        // One workflow command and the summary line: nothing in the report starts another.
+        assert_eq!(rendered.lines().count(), 2, "{rendered}");
+        assert!(
+            rendered.contains("file=locales/uk/evil\\u{1b}[2J%0Aname.ftl,line=1"),
+            "{rendered}"
+        );
     }
 
     #[test]

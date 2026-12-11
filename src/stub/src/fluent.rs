@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use common::{FastHashMap, FluentEntries, FtlWalk, VariableOptions, ftl_files, message_variables};
+use common::{
+    FastHashMap, FluentEntries, FtlWalk, VariableOptions, ftl_files, parse_ftl, strip_bom,
+    variables_of_messages,
+};
 use fluent_syntax::ast::{self, Expression, InlineExpression, PatternElement, Resource};
 use indexmap::IndexMap;
 use log::debug;
@@ -261,11 +264,18 @@ pub fn parse_ftl_files<P: AsRef<Path>>(locales_path: P) -> Result<IndexMap<Strin
     for path in paths {
         debug!("Parsing FTL file: {}", path.display());
 
+        // Without the byte order mark some editors write, which the grammar does not allow.
         let content = fs::read_to_string(&path)
+            .map(strip_bom)
             .with_context(|| format!("Failed to read FTL file: {}", path.display()))?;
 
-        let resource = fluent_syntax::parser::parse(content).map_err(|(_resource, errors)| {
-            let error_msgs: Vec<String> = errors.into_iter().map(|e| format!("{:?}", e)).collect();
+        // `parse_ftl` rather than the parser itself: nesting deep enough to overflow the stack
+        // is an error of the file, not the end of the process.
+        let resource = parse_ftl(&content).map_err(|(_resource, errors)| {
+            let error_msgs: Vec<String> = errors
+                .iter()
+                .map(|error| format!("{}:{}: {}", error.line, error.column, error.message))
+                .collect();
             anyhow::anyhow!(
                 "Parser errors in {}: {}",
                 path.display(),
@@ -324,14 +334,22 @@ impl FluentEntries for ParsedEntries<'_> {
 /// Appends the variables a message needs through the messages it references, such as `$name` in
 /// `greet = { hello }` with `hello = Hi { $name }`. Own variables keep their order; the added
 /// ones are sorted so the stub is the same on every run.
+///
+/// The variables of all messages are worked out together: one message at a time would read, for
+/// each of them, everything it references, which for messages that reference one another in a
+/// chain is the square of the locale.
 fn add_referenced_variables(messages: &mut IndexMap<String, Message>, entries: &ParsedEntries) {
-    for message in messages.values_mut() {
-        let Some(parsed) = entries.message(&message.id) else {
-            continue;
-        };
-        let collected = message_variables(entries, parsed, VariableOptions::default());
-        let mut extra: Vec<String> = collected
-            .variables
+    let (stubbed, parsed): (Vec<&mut Message>, Vec<&ast::Message<String>>) = messages
+        .values_mut()
+        .filter_map(|message| {
+            let parsed = entries.message(&message.id)?;
+            Some((message, parsed))
+        })
+        .unzip();
+    let variables = variables_of_messages(entries, parsed, VariableOptions::default());
+
+    for (message, variables) in stubbed.into_iter().zip(variables) {
+        let mut extra: Vec<String> = variables
             .into_iter()
             .filter(|variable| !message.args.contains(variable))
             .collect();
@@ -618,6 +636,26 @@ welcome = { -greeting }
     }
 
     #[test]
+    fn test_parse_ftl_files_reads_a_long_chain_of_references_in_reasonable_time() -> Result<()> {
+        // Each message references the next. Collected one message at a time, their variables
+        // take the square of the chain: minutes for this file, where it now takes a moment.
+        const LENGTH: usize = 50_000;
+        let temp_dir = TempDir::new()?;
+        let mut content = String::new();
+        for index in 0..LENGTH {
+            content.push_str(&format!("k{index} = {{ k{} }}\n", index + 1));
+        }
+        content.push_str(&format!("k{LENGTH} = end {{ $last }}\n"));
+        fs::write(temp_dir.path().join("chain.ftl"), content)?;
+
+        let messages = parse_ftl_files(temp_dir.path())?;
+
+        assert_eq!(messages.len(), LENGTH + 1);
+        assert!(messages.values().all(|message| message.args == ["last"]));
+        Ok(())
+    }
+
+    #[test]
     fn test_pattern_to_text_keeps_only_the_first_line() {
         let visitor = FluentVisitor::new();
         let pattern = message_pattern("test =\n    First line { $x }\n    second line\n");
@@ -670,6 +708,50 @@ welcome = { -greeting }
         }
 
         assert!(args.contains(&"nested".to_string()));
+    }
+
+    #[test]
+    fn test_parse_ftl_files_reads_a_file_with_a_byte_order_mark() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        fs::write(
+            temp_dir.path().join("messages.ftl"),
+            "\u{feff}hello = Hello { $name }\n",
+        )?;
+
+        let messages = parse_ftl_files(temp_dir.path())?;
+
+        assert_eq!(messages["hello"].args, ["name"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_ftl_files_reports_where_the_syntax_error_is() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        fs::write(
+            temp_dir.path().join("messages.ftl"),
+            "ok = Fine\nbroken = { $x\n",
+        )?;
+
+        let error = parse_ftl_files(temp_dir.path()).unwrap_err().to_string();
+
+        assert!(error.contains("messages.ftl: 3:1: "), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_ftl_files_refuses_nesting_that_would_overflow_the_stack() -> Result<()> {
+        // 50 000 levels end the process inside the parser when it is given the file as it is.
+        let depth = 50_000;
+        let temp_dir = TempDir::new()?;
+        fs::write(
+            temp_dir.path().join("messages.ftl"),
+            format!("deep = {}$x{}\n", "{ ".repeat(depth), " }".repeat(depth)),
+        )?;
+
+        let error = parse_ftl_files(temp_dir.path()).unwrap_err().to_string();
+
+        assert!(error.contains("nested deeper"), "{error}");
+        Ok(())
     }
 
     #[test]

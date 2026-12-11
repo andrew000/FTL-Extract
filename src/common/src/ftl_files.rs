@@ -33,9 +33,22 @@ pub fn ftl_file_entries(dir: &Path, walk: FtlWalk) -> Result<Vec<(PathBuf, fs::M
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    walk_dir(dir, walk, None, &mut files)?;
+    walk_dir(dir, walk, None, &mut files, None)?;
     files.sort_by(|(a, _), (b, _)| a.cmp(b));
     Ok(files)
+}
+
+/// Lists every directory below `dir` the walk of [`ftl_files`] goes into, sorted by path,
+/// whether or not it holds a `.ftl` file. `dir` itself is not listed, and a missing `dir`
+/// yields nothing.
+pub fn ftl_dirs(dir: &Path, walk: FtlWalk) -> Result<Vec<PathBuf>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    walk_dir(dir, walk, None, &mut files, Some(&mut dirs))?;
+    dirs.sort();
+    Ok(dirs)
 }
 
 /// The ignore files of a directory and of every directory above it within the walk, the
@@ -122,6 +135,7 @@ fn walk_dir(
     walk: FtlWalk,
     parent: Option<&IgnoreChain<'_>>,
     files: &mut Vec<(PathBuf, fs::Metadata)>,
+    mut dirs: Option<&mut Vec<PathBuf>>,
 ) -> Result<()> {
     let context = || format!("Failed to walk {}", dir.display());
     let mut listed = Vec::new();
@@ -169,7 +183,10 @@ fn walk_dir(
             }
         }
         if is_dir {
-            walk_dir(&path, walk, Some(&chain), files)?;
+            if let Some(dirs) = dirs.as_deref_mut() {
+                dirs.push(path.clone());
+            }
+            walk_dir(&path, walk, Some(&chain), files, dirs.as_deref_mut())?;
         } else {
             files.push((path, entry.metadata().with_context(context)?));
         }
@@ -179,7 +196,7 @@ fn walk_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::{FtlWalk, ftl_files};
+    use super::{FtlWalk, ftl_dirs, ftl_files};
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
@@ -343,5 +360,30 @@ mod tests {
         let files = ftl_files(&temp.path().join("missing"), FtlWalk::Filtered).unwrap();
 
         assert!(files.is_empty());
+        assert!(
+            ftl_dirs(&temp.path().join("missing"), FtlWalk::Filtered)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_dirs_are_the_ones_the_walk_goes_into() {
+        let temp = fixture();
+        let root = temp.path();
+        // Without a `.ftl` file in them, and one that `.gitignore` leaves out.
+        fs::create_dir_all(root.join("empty").join("deeper")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build").join("b.ftl"), "b = B\n").unwrap();
+        fs::write(root.join(".gitignore"), "gitignored.ftl\nbuild/\n").unwrap();
+
+        let dirs = ftl_dirs(root, FtlWalk::Filtered).unwrap();
+        assert_eq!(names(&dirs, root), vec!["empty", "empty/deeper", "pages"]);
+
+        let dirs = ftl_dirs(root, FtlWalk::All).unwrap();
+        assert_eq!(
+            names(&dirs, root),
+            vec![".hidden", "build", "empty", "empty/deeper", "pages"]
+        );
     }
 }

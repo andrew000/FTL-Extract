@@ -1,13 +1,14 @@
 use crate::ftl::cache::{
     CacheFile, CacheUpdate, cache_file_path, cache_options, cached_file_patterns,
     cached_file_to_keys, file_cache_key, file_modified_ns, keys_to_cached_file, load_cache,
-    save_cache,
+    save_cache, unusable_cache_path,
 };
 use crate::ftl::diagnostics::{
     CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic,
     ExtractionDiagnosticKind, KeyPattern, dedup_patterns,
 };
 use crate::ftl::matcher::{FluentEntry, FluentKey, I18nMatcher, merge_key_occurrence};
+use crate::ftl::python_source::PythonModule;
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use anyhow::Result;
 use common::LineIndex;
@@ -345,17 +346,17 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
             );
         }
     };
-    let module = match ruff_python_parser::parse_module(code) {
+    let module = match PythonModule::parse(code) {
         Ok(m) => m,
         Err(err) => {
-            let location = LineIndex::new(code).line_column(code, err.location.start().to_usize());
+            let location = LineIndex::new(code).line_column(code, err.offset);
             return (
                 FastHashMap::default(),
                 Vec::new(),
                 vec![file_diagnostic(
                     ExtractionDiagnosticKind::ParseError,
                     file,
-                    format!("Failed to parse Python file: {}", err.error),
+                    format!("Failed to parse Python file: {}", err.message),
                     location,
                 )],
             );
@@ -373,6 +374,7 @@ fn parse_file(file: &Path, file_size: u64, options: ParseOptions<'_>) -> ParsedF
     );
 
     matcher.visit_body(module.suite());
+    module.walked(matcher.nesting);
 
     (matcher.fluent_keys, matcher.patterns, matcher.diagnostics)
 }
@@ -471,18 +473,20 @@ pub(crate) fn extract_fluent_keys(
     cache_path: Option<&Path>,
     clear_cache: bool,
 ) -> Result<CodeExtraction> {
-    let mut cache = use_cache.then(|| {
-        open_extraction_cache(
-            &i18n_keys,
-            &i18n_keys_prefix,
-            exclude_dirs,
-            &ignore_attributes,
-            &ignore_kwargs,
-            default_ftl_file,
-            cache_path,
-            clear_cache,
-        )
-    });
+    let mut cache = use_cache
+        .then(|| {
+            open_extraction_cache(
+                &i18n_keys,
+                &i18n_keys_prefix,
+                exclude_dirs,
+                &ignore_attributes,
+                &ignore_kwargs,
+                default_ftl_file,
+                cache_path,
+                clear_cache,
+            )
+        })
+        .flatten();
     let (extraction, cache_updates) = extract_fluent_keys_with_cache(
         path,
         &i18n_keys,
@@ -502,7 +506,8 @@ pub(crate) fn extract_fluent_keys(
 }
 
 /// Loads the extraction cache for these settings, or starts an empty one; returns it with the
-/// path it is saved to.
+/// path it is saved to. `None`, and the run goes on without a cache, when the cache path is a
+/// symlink or is reached through one: see [`unusable_cache_path`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_extraction_cache(
     i18n_keys: &FastHashSet<String>,
@@ -513,7 +518,16 @@ pub(super) fn open_extraction_cache(
     default_ftl_file: &Path,
     cache_path: Option<&Path>,
     clear_cache: bool,
-) -> (PathBuf, CacheFile) {
+) -> Option<(PathBuf, CacheFile)> {
+    let cache_file_path = cache_file_path(cache_path);
+    if let Some(problem) = unusable_cache_path(&cache_file_path) {
+        error!(
+            target: "extractor:code",
+            "Running without the cache: {problem}. Remove it, or point `--cache-path` at a real directory."
+        );
+        return None;
+    }
+
     let options = cache_options(
         i18n_keys,
         i18n_keys_prefix,
@@ -522,9 +536,8 @@ pub(super) fn open_extraction_cache(
         exclude_dirs,
         default_ftl_file,
     );
-    let cache_file_path = cache_file_path(cache_path);
     let cache = load_cache(&cache_file_path, &options, clear_cache);
-    (cache_file_path, cache)
+    Some((cache_file_path, cache))
 }
 
 /// Applies the per-file updates of a scan; returns whether the cache changed.
@@ -870,6 +883,36 @@ class Mock:
         let mut keys = matcher.fluent_keys.into_keys().collect::<Vec<_>>();
         keys.sort_unstable();
         keys
+    }
+
+    /// Code nested thousands of levels deep used to overflow the stack and abort the run. Now
+    /// the key at the bottom is found, or the file is reported as one that does not parse.
+    #[test]
+    fn test_deeply_nested_code_is_extracted_without_overflowing_the_stack() {
+        use crate::ftl::python_source::tests::{nested_sources, on_a_small_stack};
+
+        on_a_small_stack(|| {
+            let temp = TempDir::new().unwrap();
+            for depth in [1_500, 20_000] {
+                for (name, source) in nested_sources(depth) {
+                    let path = temp.path().join("deep.py");
+                    std::fs::write(&path, &source).unwrap();
+
+                    let (keys, _, diagnostics) =
+                        super::parse_file(&path, source.len() as u64, i18n_options());
+
+                    if diagnostics.is_empty() {
+                        assert!(keys.contains_key("deep"), "{name} at {depth}");
+                    } else {
+                        assert!(
+                            diagnostics.iter().all(|diagnostic| diagnostic.kind
+                                == ExtractionDiagnosticKind::ParseError),
+                            "{name} at {depth}: {diagnostics:?}"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// The pre-check never skips a file the matcher would find a key in, wherever Python

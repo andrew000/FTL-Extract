@@ -59,7 +59,7 @@ finds exactly the keys `ftl extract` finds.
 
 | Check          | Needs `--code-path` | Reports                                                                 |
 |----------------|:-------------------:|-------------------------------------------------------------------------|
-| `syntax`       |                     | `.ftl` files that do not parse, with line and column.                   |
+| `syntax`       |                     | `.ftl` files that do not parse, with line and column. Placeables and call arguments nested deeper than 100 levels count as a syntax error; a byte order mark at the start of a file does not. |
 | `duplicates`   |                     | Messages or terms defined more than once in one locale, in one file or in several. Fluent keeps only one definition, and `ftl extract` refuses to run. |
 | `references`   |                     | `{ message }` or `{ -term }` references to entries that do not exist.   |
 | `untranslated` |                     | Messages that are still the placeholder `ftl extract` writes: the key alone (`button-help = button-help`) or the key followed only by variables (`welcome = welcome{ $name }`). |
@@ -68,7 +68,7 @@ finds exactly the keys `ftl extract` finds.
 | `kwargs`       | yes                 | Messages whose variables differ from the keyword arguments in code.     |
 | `parity`       |                     | Messages and `.ftl` files that a locale has and the [reference locale](#reference-locale) does not, or the other way round. |
 | `variables`    |                     | Messages whose variables differ from the same message in the reference locale. |
-| `extraction`   | yes                 | Python files that cannot be read or parsed. Reported by `missing`, `stale` and `kwargs`, since their results are incomplete while such files exist. |
+| `extraction`   | yes                 | Python files that cannot be read or parsed, and the calls `ftl extract` refuses: `invalid-key`, `invalid-path`, `invalid-kwarg`, and a key used with different files or keyword arguments. Reported by `missing`, `stale` and `kwargs`, since their results are incomplete while such files or calls exist. |
 
 `--check all`, or no `--check` at all, runs every check, so it needs a code path too; without one the command exits
 with `2`. To check only the locale files, list the checks: `--check syntax --check references --check untranslated`.
@@ -169,6 +169,12 @@ FTL check: 1 errors, 1 warnings
 Errors become `::error`, warnings `::warning`. The file is the `.ftl` location when it has a line and the code
 location otherwise, relative to the working directory, so run `ftl check` from the repository root. See
 [CI integration](../ci.md#github-actions).
+
+File names, keys and translations come from the project being checked, so the `terminal` and `github` formats print
+the control characters in them as escapes: an escape character is shown as `\u{1b}` instead of reaching the terminal
+or the job log. The same holds for the log messages of every command. `json` escapes them as JSON does. In the
+file names, locale names, keys and messages of the `terminal` format, the characters that set the direction of text,
+such as U+202E, are shown as escapes too; a suggested translation keeps them.
 
 ## Reports
 

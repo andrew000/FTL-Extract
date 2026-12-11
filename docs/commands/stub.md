@@ -45,6 +45,11 @@ arguments of its own call, such as `{ -brand(case: "gen") }`.
 When a key is both a message and a prefix of other keys (`menu` and `menu-title`), the stub declares both an
 `@overload` method and a namespace class under that name.
 
+The namespace class is named after the key part in PascalCase, so `foo_bar` and `fooBar`, or `foo` and `Foo`, would
+get the same name. Within one class the second and further of them, in sorted order, get a number: `Foo = __Foo`,
+`foo = __Foo_2`. Both keys stay in the stub, each with its own class. The class names are internal; code uses the
+attribute, `i18n.foo.x()`.
+
 The stub also declares `I18nContext`, with the methods of
 [aiogram-i18n](https://github.com/aiogram/i18n)'s context (`get`, `set_locale`, `use_locale`, `use_context`,
 `set_context`), and `L: LazyFactory` for lazy strings.

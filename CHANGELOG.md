@@ -1,5 +1,99 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Python code nested deeply in f-strings took time that grew with the square of the depth: seconds for a few hundred
+  kilobytes of `f"{f"{…}"}"` or `f"{x:{…}}"`, in every command that reads the code. Brackets, the braces of f-string
+  replacement fields among them, may now nest at most 1000 levels deep; Python itself stops at 200. A deeper file is
+  a `parse-error` at the bracket that goes past the limit, with a line and a column, in `ftl extract`, `ftl check` and
+  `ftl rename`, and `--allow-parse-errors` skips it as any other file that does not parse. The file is refused before
+  it is parsed. Brackets in strings, bytes literals, comments and docstrings do not count. The time went into a scan
+  of every replacement field for syntax that Python 3.11 does not allow, which the parser runs when it parses for
+  3.11, its default, and whose findings `ftl` never used; Python code is now parsed for a later version, which skips
+  it, and gives the same tree and the same errors.
+- `ftl extract` took time that grows with the square of a chain of messages that each reference the next, when the
+  code uses every message of it: about 2 seconds for 5 000 messages and 8 seconds for 10 000. One key at a time, the
+  rest of the chain was read again for every key. Now the variables and the references of all the keys of a locale
+  are worked out together, reading each message once, and the variables of a message are gathered only up to one
+  more than the call passes, since past that the message differs from the call anyway: 10 000 messages take 0.05
+  seconds and 200 000 about a second. This was listed under "Known limitations" in `SECURITY.md`; it is removed
+  from there.
+- Log messages kept the characters that set the direction of text (U+061C, U+200E, U+200F, U+202A–U+202E,
+  U+2066–U+2069), so a path, key or locale name quoted in the log could read as another: `a\u{202e}lft.b` shows
+  as `ab.tfl`. Every log message now prints them as `\u{…}`, as the paths and keys of `ftl check` already did.
+  Line breaks and tabs stay, and the further lines of a message are still indented. Suggested translations in
+  `ftl check` reports and diffs from `--diff` keep them, as Arabic and Hebrew text needs them.
+
+### Breaking changes
+
+- A Python file with brackets or f-string replacement fields nested deeper than 1000 levels no longer parses: see
+  "Security" above.
+- `ftl extract` and `ftl rename --to` create no `.ftl` file that the walk of the locale would not read, and ask that
+  walk itself, locale by locale: a new file in a hidden directory, by name or on Windows by the hidden attribute, or
+  one a `.gitignore` or `.ignore` of the locale excludes, by its name or by a directory on the way. Before, such a
+  file in an ignored directory, or in a directory with the hidden attribute, was created by the first run and
+  refused by every run after it, as a file that exists and was not read. Now the first run refuses it too, before
+  it writes anything for that locale, and names the reason: `build/menu.ftl: refusing to create a file `ftl` would
+  not read: `build` is ignored by the rule `build/` in `.gitignore``. `ftl rename --to` checks every locale it
+  reads, whether or not that locale defines the message. A file that exists and was not read is still refused as
+  before.
+- A `_path=` in a hidden directory, such as `_path=".drafts/menu.ftl"`, is no longer an `invalid-path` error found in
+  the code: whether `ftl` reads that directory depends on the ignore files of each locale. Without a rule that asks
+  for it, `ftl extract` still refuses it from the first run, now with `refusing to create a file in a hidden
+  directory, where `ftl` reads no files: `.drafts` is a hidden directory (its name starts with `.`)`, and
+  `ftl check` reports the key as `missing` in that file instead of as an `extraction` error.
+
+### Fixed
+
+- `_path=".shown/menu.ftl"`, and `ftl rename --to .shown/menu.ftl`, were refused as a hidden directory even when the
+  locale's `.gitignore` or `.ignore` has `!.shown/` and `ftl` reads that directory. Such a file is now written, also
+  when `.shown` does not exist yet, and merged into on the next run.
+- `ftl stub` declared one class twice for keys whose parts are the same in PascalCase, such as `foo_bar-x` and
+  `fooBar-x` (`__FooBar`) or `foo-x` and `Foo-x` (`__Foo`). Type checkers took one of the two classes for both
+  attributes, so the keys under the other were reported as missing or with the wrong arguments; pyright also
+  reported `reportRedeclaration`. Now the second and further such classes in one class get a number, `__Foo_2`,
+  and each key keeps its own class.
+- The `key-message-conflict` and `key-path-conflict` lines for a key used in different forms in different files, and
+  the calls they named, changed from run to run and with the number of threads: they followed how the files were
+  split between threads. Now there is one line for each form that conflicts with the kept call, naming the first call
+  of that form, so the list is the same on every run and shorter: twelve files calling one key with three different
+  keyword arguments gave 7 to 9 lines, now 2.
+- The call kept for such a key, the first call without `**kwargs` by file path and position, also depended on that
+  split. `ftl check` takes the key's variables and `.ftl` file from it even after an `extraction` error, so `kwargs`
+  and `missing` could pass on one run and fail on another for the same code and locales. The extraction cache file
+  is now also written the same on every run.
+
+### Performance
+
+- `ftl extract` no longer walks every message in use a second time to find what its attributes reference. That
+  comes from the same single reading of the locale as the variables, and a message of text and `{ $variables }`
+  without attributes is not read beyond the comparison of its variables.
+- `ftl extract` no longer checks the variable names of every message of every locale before writing. The names
+  of a key found in code are checked by the matcher (`invalid-kwarg`), those read from `.ftl` files by the parser,
+  and an entry of the extraction cache is now checked as it is loaded: its key name, variable names and `.ftl`
+  path must be what the matcher accepts in code. An entry that is not is dropped for that file alone, which is
+  read again from the source as a changed one is, with a warning; the rest of the cache is still used. The check
+  of key names and paths right before writing stays.
+- `ftl rename` parses each Python file once instead of twice: the pass that extracts the keys also finds the calls
+  to rewrite, so a file that the rename does not touch is parsed once. A file that is rewritten is parsed once more,
+  to check that the rewritten code still gives the expected keys; before, it was parsed three times. As before, a
+  rename that fails any check writes nothing. On a project of 2 000 Python files and five locales a rename took
+  0.30 seconds and now takes 0.27.
+- Measured with the `extract_bench` benchmarks on Windows, `ftl extract` is about 4% faster than 0.13.1 on 2 000 keys
+  in ten locales (8.4 ms to 8.1 ms) and within the noise of 0.13.1 on the project benchmarks. It is still slower than
+  0.13.0, by about 13% on that benchmark (7.1 ms).
+
+### Internal
+
+- The release wheels, CI and the macOS test run are built with the Rust named in `.github/rust-toolchain.txt`
+  (now `1.100.1`), not with whatever `rustup` or the runner image had: the Linux wheels used to get the latest Rust
+  at build time, Windows and macOS `rustup update stable`. Moving to another Rust is a change of that one line.
+  Local builds keep the Rust you have; it only has to meet `rust-version` in `Cargo.toml`.
+- CI runs `cargo test --workspace` on Linux aarch64 and on musl (x86_64 and aarch64) too, inside the container that
+  builds the wheel for that platform. Before, those jobs only built the wheel and ran `ftl --version`.
+
 ## 0.13.1 — 2026-12-11
 
 This is a security release. It holds breaking changes although it is a patch version, and that is on purpose:

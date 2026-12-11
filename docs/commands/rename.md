@@ -76,7 +76,8 @@ there.
 - a name is not a Fluent identifier, or is a term (`-brand`): only messages are renamed;
 - the new name is already used in code, or already defined in a locale;
 - the old name is neither used in code nor defined in any locale;
-- a Python file or a `.ftl` file of a renamed locale does not parse, or a call is an `invalid-key`, `invalid-path`
+- a Python file or a `.ftl` file of a renamed locale does not parse (a Python file whose brackets nest deeper than
+  1000 levels counts as one that does not parse), or a call is an `invalid-key`, `invalid-path`
   or `invalid-kwarg` error, or a key is used with different files or keyword arguments;
 - a locale defines the old name more than once;
 - a call cannot be rewritten: its key is split across several string literals (`"menu-" "title"`), its `_path=` is
@@ -84,9 +85,12 @@ there.
   (see above);
 - `--to` goes up out of the locale directory, has an empty or `.` segment (`./menu.ftl`), holds a backslash or a
   quote (write `pages/menu.ftl`, also on Windows), or is not a `.ftl` file;
-- `--to` is in a hidden directory, one whose name starts with `.`, such as `.drafts/menu.ftl`: `ftl` reads no files
-  there, so the next `ftl extract` could not merge into the file. It is the
-  [rule `_path=` has](../concepts/file-layout.md#choosing-a-file-with-_path);
+- the `--to` file would be a new file that `ftl` does not read: in a hidden directory, one whose name starts with `.`
+  such as `.drafts/menu.ftl` or on Windows one with the hidden attribute, or excluded by a `.gitignore` or `.ignore`
+  of the locale. The next `ftl extract` could not merge into the file. It holds in every locale `ftl rename` reads,
+  whether or not that locale defines the message, and a hidden directory that an ignore file asks for, with a rule
+  such as `!.shown/`, is allowed. It is the
+  [rule `_path=` has](../concepts/file-layout.md#files-ftl-would-not-read);
 - the `--to` file would be a new file that differs only in case from a file of a locale, in the whole path:
   `Menu.ftl` next to `menu.ftl`, `Pages/menu.ftl` next to `pages/menu.ftl`. The names are compared, on every
   platform and in every locale `ftl rename` reads, whether or not that locale defines the message. It is
@@ -99,12 +103,13 @@ there.
   `Pages and pages: differ only in case, which is one directory on Windows and macOS; refusing to write into them`.
   A directory spelled as one that exists is that directory, also when another next to it differs only in case.
   Ignored directories are not compared;
-- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, in a directory with the
-  hidden attribute on Windows, also when it is spelled in another case on a disk that ignores case. Writing it
-  would drop what it holds.
+- the `--to` file exists but is not read: ignored by a `.gitignore` or `.ignore` file, in a hidden directory (a
+  name starting with `.`, or the hidden attribute on Windows), also when it is spelled in another case on a disk
+  that ignores case. Writing it would drop what it holds.
 
-After rewriting, the code is scanned again to make sure the new key is found at the same calls, with the same
-keyword arguments and in the same file, and the locale files are parsed again.
+Each Python file is parsed once: the same pass extracts the keys and finds the calls to rewrite. After rewriting,
+each rewritten file is parsed again to make sure the new key is found at the same calls, with the same keyword
+arguments and in the same file, and the locale files are parsed again.
 
 ## F-string keys
 

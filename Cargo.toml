@@ -55,6 +55,8 @@ serde_json = { version = "1.0" }
 smallvec = { version = "1.15" }
 stacker = { version = "0.1" }
 toml = { version = "1.2" }
+# The identifier tables `ruff_python_parser` lexes with, for the nesting check of Python sources.
+unicode-ident = { version = "1.0" }
 
 [profile.release]
 opt-level = 3

@@ -12,14 +12,21 @@
 //! - dropping the tree, which is compiler-generated recursion that cannot check anything on its
 //!   way: [`PythonModule`] drops a deep tree on a stack sized for its depth.
 //!
-//! Nothing is refused for being deep. CPython itself gives up at 200 nested parentheses, so real
-//! code never comes near any of this.
+//! Brackets, the braces of f-string replacement fields among them, may nest no deeper than
+//! [`MAX_PYTHON_NESTING`]: past that, the parser takes time that grows with the square of the
+//! depth on nested f-strings, so such a source is refused before it is parsed (see [`nesting`]).
+//! What nests without brackets, such as `- - x`, `not not x`, `a.b.c`, `a + b + c` or
+//! `lambda: lambda: x`, is parsed at any depth, so the tree can still be as deep as the source is
+//! long.
 
+mod nesting;
+
+pub(crate) use nesting::MAX_PYTHON_NESTING;
 use ruff_python_ast::visitor::source_order::{
     SourceOrderVisitor, walk_expr, walk_interpolated_string_element, walk_pattern, walk_stmt,
 };
-use ruff_python_ast::{Expr, InterpolatedStringElement, ModModule, Pattern, PySourceType, Stmt};
-use ruff_python_parser::Parsed;
+use ruff_python_ast::{Expr, InterpolatedStringElement, ModModule, Pattern, PythonVersion, Stmt};
+use ruff_python_parser::{Mode, ParseOptions, Parsed};
 use std::cell::Cell;
 
 /// The stack is looked at once in this many levels, to keep the check out of the way of code
@@ -36,7 +43,9 @@ const DROP_IN_PLACE_DEPTH: usize = 64;
 /// Stack one level of the tree takes to drop, generously.
 const DROP_STACK_PER_LEVEL: usize = 4 * 1024;
 /// A tree deeper than this is not dropped at all: the stack it would need is no longer worth
-/// asking for. Its memory goes back to the system when the process ends.
+/// asking for. Its memory goes back to the system when the process ends. Brackets never nest
+/// this deep past [`MAX_PYTHON_NESTING`], but `- - - x` and the other forms without them still
+/// do.
 const DROP_MAX_DEPTH: usize = 16 * 1024;
 
 /// How deep a visitor is in the syntax tree, and how deep it has been.
@@ -111,7 +120,7 @@ macro_rules! nested_visits {
 pub(crate) use nested_visits;
 
 /// Why a Python source does not parse: the first error, as `ruff_python_parser::parse_module`
-/// reports it.
+/// reports it, or the bracket that nests deeper than [`MAX_PYTHON_NESTING`].
 #[derive(Debug)]
 pub(crate) struct PythonParseError {
     pub(crate) message: String,
@@ -127,18 +136,54 @@ pub(crate) struct PythonModule {
     depth: Cell<Option<usize>>,
 }
 
+/// How Python sources are parsed: as modules, for a Python from 3.12 on.
+///
+/// The version only decides which syntax the parser reports as too new for it, in a list of its
+/// own that nothing here reads; the tree and the errors are the same for every version. Up to
+/// 3.11 the parser also scans every f-string replacement field, its text and its tokens, for
+/// what PEP 701 allowed in 3.12, and that scan covers every field nested in it again: the time
+/// it takes grows with the square of the nesting. Even in a source it reads in another way than
+/// [`MAX_PYTHON_NESTING`] counts, which can happen after a syntax error, that scan does not run.
+fn parse_options() -> ParseOptions {
+    ParseOptions::from(Mode::Module).with_target_version(PythonVersion::latest())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread ran the parser, so that tests can tell a source was refused
+    /// without it.
+    pub(crate) static PARSER_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl PythonModule {
+    /// Parses `source`, unless its brackets nest deeper than [`MAX_PYTHON_NESTING`]: then the
+    /// error points at the bracket that goes over, and the parser does not run.
     pub(crate) fn parse(source: &str) -> Result<Self, PythonParseError> {
+        if let Some(offset) = nesting::too_deep(source) {
+            return Err(PythonParseError {
+                message: format!(
+                    "Brackets and f-string replacement fields are nested deeper than \
+                     {MAX_PYTHON_NESTING} levels"
+                ),
+                offset,
+            });
+        }
         match Self::parse_unchecked(source) {
             (module, None) => Ok(module),
             (_, Some(error)) => Err(error),
         }
     }
 
-    /// What the parser built, with the first error when the source does not parse.
+    /// What the parser built, with the first error when the source does not parse. Nothing
+    /// limits the nesting here.
     fn parse_unchecked(source: &str) -> (Self, Option<PythonParseError>) {
+        #[cfg(test)]
+        PARSER_RUNS.with(|runs| runs.set(runs.get() + 1));
+
         // Not `parse_module`: on an error it drops the tree itself, however deep it is.
-        let parsed = ruff_python_parser::parse_unchecked_source(source, PySourceType::Python);
+        let parsed = ruff_python_parser::parse_unchecked(source, parse_options())
+            .try_into_module()
+            .expect("a module is parsed as a module");
         let error = parsed.errors().first().map(|error| PythonParseError {
             message: error.error.to_string(),
             offset: error.location.start().to_usize(),
@@ -331,11 +376,13 @@ pub(crate) mod tests {
         });
     }
 
+    /// Brackets that deep are refused now, so the tree is built of unary minuses, which the
+    /// nesting ceiling does not count.
     #[test]
     fn a_tree_too_deep_to_drop_is_left_alone() {
         on_a_small_stack(|| {
             let depth = DROP_MAX_DEPTH * 4;
-            let source = format!("x = {}1{}\n", "[".repeat(depth), "]".repeat(depth));
+            let source = format!("x = {}1\n", "-".repeat(depth));
             let module = PythonModule::parse(&source).unwrap_or_else(|error| {
                 panic!("{} at {}", error.message, error.offset);
             });
@@ -344,6 +391,129 @@ pub(crate) mod tests {
             assert!(measure.0.deepest() >= depth);
             module.walked(measure.0);
         });
+    }
+
+    /// The three forms of the measurements of 0.13.1: nested f-strings and nested format specs,
+    /// which take the parser a time growing with the square of their depth, and parentheses.
+    /// Each nests `depth` levels of brackets, the parentheses of the call of `i18n` at the
+    /// bottom included.
+    pub(crate) fn quadratic_forms(depth: usize) -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "nested f-strings",
+                format!(
+                    "x = {}i18n.get('deep'){}\n",
+                    "f\"{".repeat(depth - 1),
+                    "}\"".repeat(depth - 1)
+                ),
+            ),
+            (
+                "nested format specs",
+                format!(
+                    "x = f\"{}{{i18n.get('deep'){}\"\n",
+                    "{x:".repeat(depth - 2),
+                    "}".repeat(depth - 1)
+                ),
+            ),
+            (
+                "parentheses",
+                format!(
+                    "x = {}i18n.get('deep'){}\n",
+                    "(".repeat(depth - 1),
+                    ")".repeat(depth - 1)
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_source_nested_too_deep_is_refused_without_parsing() {
+        on_a_small_stack(|| {
+            for depth in [MAX_PYTHON_NESTING + 1, 80_000] {
+                for (name, source) in quadratic_forms(depth) {
+                    let runs = PARSER_RUNS.with(Cell::get);
+                    let error = PythonModule::parse(&source)
+                        .err()
+                        .unwrap_or_else(|| panic!("{name} at {depth} is accepted"));
+                    assert_eq!(PARSER_RUNS.with(Cell::get), runs, "{name} at {depth}");
+                    assert!(error.message.contains("nested deeper than"), "{name}");
+                    // The error points at the bracket that goes over.
+                    assert!(matches!(source.as_bytes()[error.offset], b'(' | b'{'));
+                    assert_eq!(
+                        source[..=error.offset]
+                            .bytes()
+                            .filter(|byte| matches!(byte, b'(' | b'{'))
+                            .count(),
+                        MAX_PYTHON_NESTING + 1,
+                        "{name} at {depth}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_source_nested_up_to_the_ceiling_is_parsed() {
+        on_a_small_stack(|| {
+            for (name, source) in quadratic_forms(MAX_PYTHON_NESTING) {
+                let runs = PARSER_RUNS.with(Cell::get);
+                let module = PythonModule::parse(&source)
+                    .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+                assert_eq!(PARSER_RUNS.with(Cell::get), runs + 1, "{name}");
+                let mut measure = Measure::default();
+                measure.visit_body(module.suite());
+                assert!(measure.0.deepest() > 0, "{name}");
+                module.walked(measure.0);
+            }
+        });
+    }
+
+    /// The parser skips the scan of f-strings for Python 3.11 only for a version that has
+    /// PEP 701; that is the condition it checks.
+    #[test]
+    fn the_parser_targets_a_python_with_pep_701() {
+        assert!(parse_options().target_version().supports_pep_701());
+    }
+
+    /// Parsed for 3.12 and later, a source gives the tree, the errors and the tokens it gives
+    /// parsed the default way, for Python 3.11: on random sources, valid or not, and on
+    /// f-strings with everything the scan for 3.11 looks at.
+    #[test]
+    fn the_target_version_changes_nothing_that_is_read() {
+        use super::nesting::tests::{FUZZ_ROUNDS, Random, random_source};
+
+        let fixed = [
+            "x = f'{a}' + f\"{b!r:>{width}}\" + f'{c=}'\n",
+            "x = f\"{f\"{f\"{1 + 1}\"}\"}\"\n",
+            "x = f'{\"\\n\".join(a)}'\n",
+            "x = f'''{\n    a  # comment\n}'''\n",
+            "x = f\"{\n    1\n}\"\n",
+            "x = f'{1:\\x64}' + f'{1:\"d\"}' + f\"{1:''}\"\n",
+            "x = f'{a' + f'{b!r' + f\"{'\n",
+            "x = t'{a}' + rf'\\d{b}'\n",
+        ];
+        let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+        let sources = fixed
+            .iter()
+            .map(|source| source.to_string())
+            .chain((0..FUZZ_ROUNDS).map(|_| random_source(&mut random)));
+
+        for source in sources {
+            let ours = ruff_python_parser::parse_unchecked(&source, parse_options())
+                .try_into_module()
+                .unwrap();
+            let default = ruff_python_parser::parse_unchecked_source(
+                &source,
+                ruff_python_ast::PySourceType::Python,
+            );
+            assert_eq!(ours.syntax(), default.syntax(), "{source:?}");
+            assert_eq!(ours.errors(), default.errors(), "{source:?}");
+            assert_eq!(
+                ours.tokens().as_ref(),
+                default.tokens().as_ref(),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

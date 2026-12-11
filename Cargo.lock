@@ -524,6 +524,7 @@ dependencies = [
  "smallvec",
  "stacker",
  "tempfile",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1389,6 +1390,8 @@ dependencies = [
  "fluent-syntax",
  "indexmap",
  "log",
+ "ruff_python_ast",
+ "ruff_python_parser",
  "serde",
  "serde_json",
  "tempfile",

@@ -4,9 +4,12 @@
 //! Everything is computed and checked in memory first: the edited code is matched again and the
 //! edited locales are parsed again. Only then are files written, so a refused rename changes
 //! nothing.
+//!
+//! Each Python file is parsed once to extract its keys and find the calls of the old key in the
+//! same walk; a file that is rewritten is parsed once more, to check the result.
 
 use crate::ftl::code_extractor::{
-    build_exclude_matcher, extract_fluent_keys, find_py_files, kwargs_from_key, may_call_i18n_key,
+    KeySites, extract_fluent_keys_recording_sites, kwargs_from_key, parse_python,
 };
 use crate::ftl::consts::LineEndings;
 use crate::ftl::diagnostics::KeyPattern;
@@ -16,7 +19,6 @@ use crate::ftl::matcher::{
     FluentEntry, FluentKey, I18nMatcher, KeySite, KeySiteForm, PathArgument,
 };
 use crate::ftl::process::serializer::generate_ftl;
-use crate::ftl::python_source::PythonModule;
 use crate::ftl::utils::{FastHashSet, FtlFileDiff};
 use anyhow::{Context, Result, bail};
 use common::{FtlWalk, ftl_files, parse_ftl, strip_bom, write_atomically};
@@ -185,17 +187,16 @@ fn rename_in_code(config: &RenameConfig, to: Option<&PathBuf>) -> Result<CodeRen
     let old = config.old_key.as_str();
     let new = config.new_key.as_str();
 
-    let extraction = extract_fluent_keys(
+    // The calls of the old key are found in the same walk that extracts the keys.
+    let (extraction, key_sites) = extract_fluent_keys_recording_sites(
         &config.code_path,
-        config.i18n_keys.clone(),
-        config.i18n_keys_prefix.clone(),
+        &config.i18n_keys,
+        &config.i18n_keys_prefix,
         &config.exclude_dirs,
-        config.ignore_attributes.clone(),
-        config.ignore_kwargs.clone(),
+        &config.ignore_attributes,
+        &config.ignore_kwargs,
         &config.default_ftl_file,
-        false,
-        None,
-        false,
+        old,
     )?;
     if !extraction.diagnostics.is_empty() {
         let mut message = format!(
@@ -223,11 +224,9 @@ fn rename_in_code(config: &RenameConfig, to: Option<&PathBuf>) -> Result<CodeRen
         .get(old)
         .map(|key| key.path.as_ref().clone());
 
-    let exclude_matcher = build_exclude_matcher(&config.code_path, &config.exclude_dirs)?;
-    let files = find_py_files(&config.code_path, &exclude_matcher);
-    let edited = files
-        .par_iter()
-        .map(|file| edit_file(config, to, &file.path))
+    let edited = key_sites
+        .into_par_iter()
+        .map(|file| edit_file(config, to, file))
         .collect::<Result<Vec<_>>>()?;
 
     let mut changes = Vec::new();
@@ -271,24 +270,23 @@ enum FileEdit {
     Refused(Vec<String>),
 }
 
-/// Rewrites the calls of the old key in one file. `None` when the file has none.
-fn edit_file(config: &RenameConfig, to: Option<&PathBuf>, path: &Path) -> Result<Option<FileEdit>> {
-    let content = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    if !may_call_i18n_key(&content, &config.i18n_keys) {
-        return Ok(None);
-    }
-    // Files that do not parse were reported by the extraction already.
-    let source = String::from_utf8(content)
-        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
-    let module = PythonModule::parse(&source)
-        .map_err(|err| anyhow::anyhow!("Failed to parse {}: {}", path.display(), err.message))?;
-
-    let mut matcher = matcher(config, path, &source).record_sites_of(&config.old_key);
-    matcher.visit_body(module.suite());
-    module.walked(matcher.nesting);
-    if matcher.sites.is_empty() {
+/// Rewrites the calls of the old key in one file, which the extraction found and parsed already.
+/// `None` when the file has none.
+fn edit_file(
+    config: &RenameConfig,
+    to: Option<&PathBuf>,
+    file: KeySites,
+) -> Result<Option<FileEdit>> {
+    let KeySites {
+        path,
+        source,
+        sites,
+        entry: old_entry,
+    } = file;
+    let path = path.as_path();
+    if sites.is_empty() {
         // Every call that adds a key records its site; a key without one would stay behind.
-        if matcher.fluent_keys.contains_key(&config.old_key) {
+        if old_entry.is_some() {
             bail!(
                 "Rename aborted, nothing was written: a call of `{}` in {} was not found to \
                  rewrite. Please report this.",
@@ -298,8 +296,6 @@ fn edit_file(config: &RenameConfig, to: Option<&PathBuf>, path: &Path) -> Result
         }
         return Ok(None);
     }
-    let old_entry = matcher.fluent_keys.get(&config.old_key).cloned();
-    let sites = std::mem::take(&mut matcher.sites);
 
     let mut edits = Vec::new();
     let mut refused = Vec::new();
@@ -504,7 +500,7 @@ fn verify_edited_code(
             path.display()
         )
     };
-    let module = PythonModule::parse(edited).map_err(|_| failure("does not parse"))?;
+    let module = parse_python(path, edited).map_err(|_| failure("does not parse"))?;
     let mut matcher = matcher(config, path, edited).record_sites_of(&config.new_key);
     matcher.visit_body(module.suite());
     module.walked(matcher.nesting);
@@ -692,6 +688,14 @@ fn rename_in_locale(
                 "Rename aborted, nothing was written: in {}, {}",
                 locale_dir.display(),
                 collisions.join("; ")
+            );
+        }
+        // Nor may it be a file the walk for `.ftl` files would not read, hidden or ignored in
+        // this locale: the next `extract` would find it there unread.
+        if let Err(error) = ftl_path::check_write_path(locale_dir, &to, false) {
+            bail!(
+                "Rename aborted, nothing was written: in {}, {error}",
+                locale_dir.display()
             );
         }
     }
@@ -1267,6 +1271,45 @@ mod tests {
         }
     }
 
+    /// The conflicts that stop a rename are those of `extract`: one per form of a key that
+    /// conflicts with its kept call, named with its first call.
+    #[test]
+    fn test_rename_reports_each_conflicting_form_of_a_key_once() {
+        let sources = (0..12)
+            .map(|index| {
+                (
+                    format!("code/f{index:02}.py"),
+                    format!("i18n.get(\"old\")\ni18n.get(\"k\", a{}=1)\n", index % 3),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut files = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>();
+        files.push(("locales/en/_default.ftl", "old = Old\n"));
+        let temp = project(&files);
+        let before = tree(&temp);
+        let call = |file: &str| format!("{}:2:1", temp.path().join("code").join(file).display());
+        let expected = format!(
+            "Rename aborted: 2 problem(s) found in Python sources, nothing was written.\n  \
+             - [key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a1 ({}, {})\n  \
+             - [key-message-conflict] Fluent key k is used with different keyword arguments: a0 and a2 ({}, {})",
+            call("f00.py"),
+            call("f01.py"),
+            call("f00.py"),
+            call("f02.py"),
+        );
+
+        for _ in 0..5 {
+            let error = rename(&config(&temp, "old", "new"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected);
+        }
+        assert_eq!(tree(&temp), before);
+    }
+
     #[test]
     fn test_rename_refuses_to_overwrite_a_target_it_does_not_read() {
         let temp = project(&[
@@ -1639,8 +1682,8 @@ mod tests {
 
     /// An ignored directory is not one the walk goes into, so its name is not compared, as the
     /// names of the files in it are not. The file is new next to it, or in it where names
-    /// ignore case, and nothing that exists is written over. A hidden directory cannot be
-    /// named by `--to` at all.
+    /// ignore case, and nothing that exists is written over. The ignore rules are matched
+    /// against the name as `--to` spells it.
     #[test]
     fn test_rename_does_not_compare_directories_it_does_not_read() {
         let temp = project(&[
@@ -1672,11 +1715,11 @@ mod tests {
                 fs::create_dir_all(&drafts).unwrap();
                 fs::write(drafts.join("x.ftl"), "kept = Kept\n").unwrap();
             }
-            for (to, dry_run) in [
-                (".drafts/x.ftl", false),
-                (".drafts/x.ftl", true),
-                (".drafts", false),
-                ("pages/.drafts/x.ftl", false),
+            for (to, dry_run, hidden) in [
+                (".drafts/x.ftl", false, ".drafts"),
+                (".drafts/x.ftl", true, ".drafts"),
+                (".drafts", false, ".drafts"),
+                ("pages/.drafts/x.ftl", false, "pages/.drafts"),
             ] {
                 let mut cfg = config(&temp, "a", "a");
                 cfg.to = Some(to.to_string());
@@ -1684,7 +1727,18 @@ mod tests {
 
                 let error = refused(&temp, &cfg);
 
-                assert!(error.contains("is in a hidden directory"), "{to}: {error}");
+                // A new file as one the walk would not read, one that exists as one it did not.
+                if with_existing && to == ".drafts/x.ftl" {
+                    assert!(error.contains("exists but is not one of"), "{to}: {error}");
+                } else {
+                    assert!(
+                        error.contains(&format!(
+                            "refusing to create a file in a hidden directory, where `ftl` reads \
+                             no files: `{hidden}` is a hidden directory (its name starts with `.`)"
+                        )),
+                        "{to}: {error}"
+                    );
+                }
             }
         }
 
@@ -1699,6 +1753,115 @@ mod tests {
         assert_eq!(read(&temp, "locales/en/.drafts.ftl"), "a = A\n");
         let stats = extract(extract_config(&temp, &["en"])).unwrap();
         assert!(stats.ftl_files_changed.is_empty());
+    }
+
+    /// A `--to` file that an ignore file of the locale leaves out of the walk would be created
+    /// once, and the next `extract` would find it unread. It is refused, every time, with the
+    /// rule named.
+    #[test]
+    fn test_rename_refuses_an_ignored_target() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+            ("locales/en/.gitignore", "build/\n"),
+            ("locales/en/pages/.ignore", "wip.ftl\n"),
+        ]);
+        for (to, reason) in [
+            (
+                "build/x.ftl",
+                "`build` is ignored by the rule `build/` in `.gitignore`",
+            ),
+            (
+                "pages/wip.ftl",
+                "`pages/wip.ftl` is ignored by the rule `wip.ftl` in `pages/.ignore`",
+            ),
+        ] {
+            let mut errors = Vec::new();
+            for dry_run in [true, false, false] {
+                let mut cfg = config(&temp, "a", "a");
+                cfg.to = Some(to.to_string());
+                cfg.dry_run = dry_run;
+                errors.push(refused(&temp, &cfg));
+            }
+            assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
+            assert!(
+                errors[0].contains(&format!(
+                    "{to}: refusing to create a file `ftl` would not read: {reason}"
+                )),
+                "{}",
+                errors[0]
+            );
+        }
+    }
+
+    /// The rule holds in a locale that does not define the message too: the calls get the
+    /// `_path=` for every locale, and the next `extract` would have to create the file there.
+    #[test]
+    fn test_rename_refuses_a_target_another_locale_ignores() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+            ("locales/uk/_default.ftl", "other = Інше\n"),
+            ("locales/uk/.gitignore", "build/\n"),
+        ]);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some("build/x.ftl".to_string());
+
+        let error = refused(&temp, &cfg);
+
+        assert!(error.contains("locales/uk"), "{error}");
+        assert!(
+            error.contains("`build` is ignored by the rule `build/` in `.gitignore`"),
+            "{error}"
+        );
+    }
+
+    /// A hidden directory that an ignore file asks for, with a rule such as `!.shown/`, is read,
+    /// so `--to` may move the message there, and `extract` finds it there.
+    #[test]
+    fn test_rename_moves_into_a_hidden_directory_an_ignore_file_asks_for() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\ni18n.get(\"b\")\n"),
+            ("locales/en/_default.ftl", "a = A\nb = B\n"),
+            ("locales/en/.gitignore", "!.shown/\n"),
+        ]);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some(".shown/x.ftl".to_string());
+
+        rename(&cfg).unwrap();
+
+        assert_eq!(read(&temp, "locales/en/.shown/x.ftl"), "a = A\n");
+        let stats = extract(extract_config(&temp, &["en"])).unwrap();
+        assert!(
+            stats.ftl_files_changed.is_empty(),
+            "{:?}",
+            stats.ftl_files_changed
+        );
+        assert_eq!(read(&temp, "locales/en/.shown/x.ftl"), "a = A\n");
+    }
+
+    /// On Windows a directory with the hidden attribute is hidden whatever its name.
+    #[cfg(windows)]
+    #[test]
+    fn test_rename_refuses_a_target_in_a_directory_with_the_hidden_attribute() {
+        let temp = project(&[
+            ("code/app.py", "i18n.get(\"a\")\n"),
+            ("locales/en/_default.ftl", "a = A\n"),
+        ]);
+        let drafts = temp.path().join("locales").join("en").join("drafts");
+        fs::create_dir_all(&drafts).unwrap();
+        ftl_path::hide_dir(&drafts);
+        let mut cfg = config(&temp, "a", "a");
+        cfg.to = Some("drafts/x.ftl".to_string());
+
+        let first = refused(&temp, &cfg);
+        let second = refused(&temp, &cfg);
+
+        assert_eq!(first, second);
+        assert!(
+            first.contains("`drafts` is a hidden directory (it has the hidden attribute)"),
+            "{first}"
+        );
     }
 
     #[test]
@@ -1934,6 +2097,76 @@ mod tests {
             read(&temp, "code/app.py"),
             "i18n.get(\"greeting\")\ni18n.get(r'greeting')\n"
         );
+    }
+
+    /// A Python file is parsed once to extract its keys and find the calls of the old key; one
+    /// that is rewritten once more, to check the rewritten source; one without an i18n call not
+    /// at all.
+    #[test]
+    fn test_rename_parses_a_file_it_does_not_rewrite_once_and_one_it_rewrites_twice() {
+        use crate::ftl::code_extractor::python_parses;
+
+        let temp = project(&[
+            (
+                "code/app.py",
+                "i18n.get(\"hello\", name=1)\ni18n.get(\"other\")\n",
+            ),
+            ("code/pages/menu.py", "self.i18n.hello(name=2)\n"),
+            ("code/other.py", "i18n.get(\"other\")\ni18n.menu.title()\n"),
+            // Matches the old key only as a pattern, which is not rewritten.
+            ("code/status.py", "i18n.get(f\"hel{suffix}\")\n"),
+            ("code/plain.py", "print('no call here')\n"),
+            (
+                "locales/en/_default.ftl",
+                "hello = Hi { $name }\nother = Other\nmenu-title = Menu\n",
+            ),
+        ]);
+        const FILES: [&str; 5] = [
+            "app.py",
+            "pages/menu.py",
+            "other.py",
+            "status.py",
+            "plain.py",
+        ];
+        // How many times each file was parsed so far, next to its name.
+        let counts = || {
+            FILES.map(|file| {
+                let path = file
+                    .split('/')
+                    .fold(temp.path().join("code"), |path, part| path.join(part));
+                (file, python_parses::of(&path))
+            })
+        };
+        let all = |counts: [usize; 5]| std::array::from_fn::<_, 5, _>(|i| (FILES[i], counts[i]));
+        assert_eq!(counts(), all([0, 0, 0, 0, 0]));
+
+        let mut cfg = config(&temp, "hello", "greeting");
+        cfg.dry_run = true;
+        let report = rename(&cfg).unwrap();
+        assert_eq!(report.code_sites, 2);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(counts(), all([2, 2, 1, 1, 0]));
+
+        cfg.dry_run = false;
+        rename(&cfg).unwrap();
+        assert_eq!(counts(), all([4, 4, 2, 2, 0]));
+        assert_eq!(
+            read(&temp, "code/app.py"),
+            "i18n.get(\"greeting\", name=1)\ni18n.get(\"other\")\n"
+        );
+        assert_eq!(
+            read(&temp, "code/pages/menu.py"),
+            "self.i18n.greeting(name=2)\n"
+        );
+
+        // A refused rename stops before any file is rewritten, so nothing is parsed twice.
+        let before = tree(&temp);
+        let error = rename(&config(&temp, "greeting", "other"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already used in code"), "{error}");
+        assert_eq!(tree(&temp), before);
+        assert_eq!(counts(), all([5, 5, 3, 3, 0]));
     }
 
     #[test]

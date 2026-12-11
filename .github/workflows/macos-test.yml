@@ -30,13 +30,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The runner images ship a Rust that can lag behind the workspace `rust-version`, as in
-      # ci.yml.
-      - name: Install the current stable Rust
+      # The Rust named in .github/rust-toolchain.txt, as in ci.yml; not the one of the runner
+      # image.
+      - name: Install the Rust from .github/rust-toolchain.txt
         shell: bash
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
+          toolchain="$(tr -d '[:space:]' < .github/rust-toolchain.txt)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup default "$toolchain"
           rustc --version
 
       # No cargo cache: the run is rare, and a build from nothing is the honest one.

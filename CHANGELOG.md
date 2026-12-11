@@ -16,6 +16,12 @@
 - `ftl extract` no longer walks every message in use a second time to find what its attributes reference. That
   comes from the same single reading of the locale as the variables, and a message of text and `{ $variables }`
   without attributes is not read beyond the comparison of its variables.
+- `ftl extract` no longer checks the variable names of every message of every locale before writing. The names
+  of a key found in code are checked by the matcher (`invalid-kwarg`), those read from `.ftl` files by the parser,
+  and an entry of the extraction cache is now checked as it is loaded: its key name, variable names and `.ftl`
+  path must be what the matcher accepts in code. An entry that is not is dropped for that file alone, which is
+  read again from the source as a changed one is, with a warning; the rest of the cache is still used. The check
+  of key names and paths right before writing stays.
 
 ## 0.13.1 — 2026-12-11
 

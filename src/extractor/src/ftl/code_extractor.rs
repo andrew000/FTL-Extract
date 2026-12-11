@@ -1,7 +1,6 @@
 use crate::ftl::cache::{
-    CacheFile, CacheUpdate, cache_file_path, cache_options, cached_file_patterns,
-    cached_file_to_keys, file_cache_key, file_modified_ns, keys_to_cached_file, load_cache,
-    save_cache, unusable_cache_path,
+    CacheFile, CacheUpdate, cache_file_path, cache_options, file_cache_key, file_modified_ns,
+    keys_to_cached_file, load_cache, load_cached_file, save_cache, unusable_cache_path,
 };
 use crate::ftl::diagnostics::{
     CodeLocation, ExtractedCode, ExtractedFluentKey, ExtractionDiagnostic,
@@ -15,7 +14,7 @@ use common::LineIndex;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
-use log::error;
+use log::{error, warn};
 use memchr::memmem;
 use rayon::prelude::*;
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
@@ -395,11 +394,16 @@ fn extract_from_file(
     if let Some(cached) = cached_file
         .filter(|cached| cached.size == file.size && cached.modified_ns == file.modified_ns)
     {
-        return (
-            cached_file_to_keys(cached),
-            cached_file_patterns(cached),
-            Vec::new(),
-            None,
+        if let Some((keys, patterns)) = load_cached_file(cached, options.default_ftl_file) {
+            return (keys, patterns, Vec::new(), None);
+        }
+        // An entry with anything the matcher refuses in code was not written by `ftl`. The file
+        // is read again, as a changed one is, and its entry replaced; the rest of the cache
+        // is still used.
+        warn!(
+            target: "extractor:code",
+            "{}: the cache entry of this file is not valid, reading the file again",
+            file.path.display()
         );
     }
 

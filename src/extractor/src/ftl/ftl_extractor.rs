@@ -883,7 +883,9 @@ fn write_results(
 
     // Every target is checked before any file is written, `--dry-run` included, so a bad one
     // leaves the locale as it was.
-    // Keys from the extraction cache skip the matcher, so their names are checked here too.
+    // The matcher checks the keys it finds in code, the parser the ones read from `.ftl` files,
+    // and the extraction cache its entries as it loads them, variable names included. The key
+    // names and the paths are checked here once more, as the last line before the disk.
     let case_collisions = ftl_path::locale_case_collisions(
         lang_dir,
         sorted_fluent_keys
@@ -900,25 +902,13 @@ fn write_results(
             let key_errors = keys
                 .iter()
                 .filter(|key| matches!(key.entry.as_ref(), FluentEntry::Message(_)))
-                .filter_map(move |key| {
-                    if !ftl_path::is_fluent_identifier(&key.key) {
-                        return Some(format!(
-                            "{}: refusing to write the key {:?}",
-                            path.display(),
-                            key.key
-                        ));
-                    }
-                    // Only a key from the code or the cache can have such a variable; one read
-                    // from a `.ftl` file went through the parser.
-                    let variables = simple_message_variables(key)?;
-                    let invalid = variables
-                        .iter()
-                        .find(|name| !ftl_path::is_fluent_identifier(name))?;
-                    Some(format!(
-                        "{}: refusing to write the variable {invalid:?} of the key {:?}",
+                .filter(|key| !ftl_path::is_fluent_identifier(&key.key))
+                .map(move |key| {
+                    format!(
+                        "{}: refusing to write the key {:?}",
                         path.display(),
                         key.key
-                    ))
+                    )
                 });
             path_error.into_iter().chain(key_errors)
         })
@@ -3033,49 +3023,64 @@ i18n.get("nested", _path="pages/main.ftl")
         drop(temp);
     }
 
+    /// The writer checks key names, and leaves variable names to those that hand it keys: the
+    /// matcher refuses `_count=` in code (`invalid-kwarg`), and the extraction cache an entry
+    /// with such a variable (see `cache::tests`), so this key cannot reach it from either.
     #[test]
-    fn test_write_refuses_a_variable_that_is_not_an_identifier() {
-        // A key from the extraction cache does not go through the matcher.
+    fn test_write_checks_key_names_and_leaves_variables_to_its_sources() {
+        let key = |name: &str, kwargs: &[&str]| {
+            FluentKey::new(
+                Arc::new(PathBuf::from("app.py")),
+                name.to_string(),
+                FluentEntry::Message(crate::ftl::matcher::code_message(
+                    name.to_string(),
+                    kwargs.iter().map(ToString::to_string).collect(),
+                )),
+                Arc::new(PathBuf::from(DEFAULT_FTL_FILENAME)),
+                None,
+            )
+        };
+        let write = |added: FastHashMap<String, FluentKey>, root: &Path| {
+            let lang_dir = root.join("en");
+            fs::create_dir_all(&lang_dir).unwrap();
+            let cfg = config(root.join("code"), root.to_path_buf());
+            let mut statistics = ExtractionStatistics::new();
+            statistics.init_lang("en");
+            write_results(
+                FastHashMap::default(),
+                added,
+                FastHashMap::default(),
+                FastHashMap::default(),
+                Vec::new(),
+                &Originals::default(),
+                &lang_dir,
+                &cfg,
+                &mut statistics,
+                "en",
+            )
+        };
+
+        // A key name is still refused, and nothing is written.
         let temp = TempDir::new().unwrap();
-        let lang_dir = temp.path().join("en");
-        fs::create_dir_all(&lang_dir).unwrap();
-        let cfg = config(temp.path().join("code"), temp.path().to_path_buf());
-        let mut statistics = ExtractionStatistics::new();
-        statistics.init_lang("en");
-
-        let path = Arc::new(PathBuf::from(DEFAULT_FTL_FILENAME));
-        let key = FluentKey::new(
-            Arc::new(PathBuf::from("app.py")),
-            "count".to_string(),
-            FluentEntry::Message(crate::ftl::matcher::code_message(
-                "count".to_string(),
-                vec!["ok".to_string(), "_count".to_string()],
-            )),
-            path,
-            None,
-        );
-        let added = FastHashMap::from_iter([("count".to_string(), key)]);
-
-        let error = write_results(
-            FastHashMap::default(),
-            added,
-            FastHashMap::default(),
-            FastHashMap::default(),
-            Vec::new(),
-            &Originals::default(),
-            &lang_dir,
-            &cfg,
-            &mut statistics,
-            "en",
-        )
-        .unwrap_err()
-        .to_string();
-
+        let added = FastHashMap::from_iter([
+            ("count".to_string(), key("count", &["ok"])),
+            ("bad key".to_string(), key("bad key", &[])),
+        ]);
+        let error = write(added, temp.path()).unwrap_err().to_string();
         assert!(
-            error.contains("refusing to write the variable \"_count\" of the key \"count\""),
+            error.contains("refusing to write the key \"bad key\""),
             "{error}"
         );
         assert!(files_under(temp.path()).is_empty());
+
+        // The variables are not looked at again.
+        let temp = TempDir::new().unwrap();
+        let added =
+            FastHashMap::from_iter([("count".to_string(), key("count", &["ok", "_count"]))]);
+        write(added, temp.path()).unwrap();
+        let written =
+            fs::read_to_string(temp.path().join("en").join(DEFAULT_FTL_FILENAME)).unwrap();
+        assert!(written.contains("$_count"), "{written}");
     }
 
     #[test]

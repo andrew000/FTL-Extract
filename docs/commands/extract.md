@@ -165,6 +165,11 @@ The cache is neither read nor written through a link: when the cache directory o
 a junction on Windows), or the cache file is not a regular file, the run goes on without the cache and logs why.
 A cache file that is damaged, cut short or larger than 128 MiB is ignored and the sources are read again.
 
+The entry of a Python file is checked as it is loaded, as the code would be: a key or variable name that is not a
+Fluent identifier, or a `.ftl` path that `_path=` could not name, makes the entry invalid. That file is then read
+again from the source, as a changed one is, and its entry replaced; the rest of the cache is still used. A warning
+in the log names the file.
+
 A locale is skipped as well when the last run left it unchanged and neither its `.ftl` files (their list, sizes and
 modification times) nor what the code asks of it (the keys, their files and variables, `comment-keys-mode` and
 `line-endings`) changed since. A locale that a run changed, or would change in a dry run, is read again on the next

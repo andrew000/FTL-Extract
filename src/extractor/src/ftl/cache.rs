@@ -1,6 +1,7 @@
 use crate::ftl::code_extractor::kwargs_from_key;
 use crate::ftl::consts::DEFAULT_CACHE_DIR;
 use crate::ftl::diagnostics::{CodeLocation, KeyPattern};
+use crate::ftl::ftl_path;
 use crate::ftl::matcher::{FluentEntry, FluentKey, code_message};
 use crate::ftl::utils::{FastHashMap, FastHashSet};
 use bincode_next::{Decode, Encode};
@@ -441,30 +442,76 @@ fn fluent_key_to_cached_key(fluent_key: FluentKey) -> CachedFluentKey {
     }
 }
 
-pub(super) fn cached_file_to_keys(cached: &CachedPyFile) -> FastHashMap<String, FluentKey> {
+/// Whether `path` is a `.ftl` path the matcher could give a call: the default file, or what a
+/// `_path=` it accepts resolves to. The resolved path is checked as the raw one is, which only
+/// differs from it by dropped `.` and empty names and by the default file name added to a
+/// directory.
+fn is_matcher_ftl_path(path: &Path, default_ftl_file: &Path) -> bool {
+    path.as_os_str() == default_ftl_file.as_os_str()
+        || (ftl_path::is_ftl_file(path)
+            && path
+                .to_str()
+                .is_some_and(|raw| ftl_path::raw_ftl_path_error(raw).is_none()))
+}
+
+/// Whether the matcher could have found `cached` in code: a key name and variable names that
+/// are Fluent identifiers, and a `.ftl` path it accepts.
+fn is_matcher_key(cached: &CachedFluentKey, default_ftl_file: &Path) -> bool {
+    ftl_path::is_fluent_identifier(&cached.key)
+        && cached
+            .kwargs
+            .iter()
+            .all(|name| ftl_path::is_fluent_identifier(name))
+        && is_matcher_ftl_path(&cached.ftl_path, default_ftl_file)
+}
+
+/// Whether the matcher could have found `cached` in code: an f-string pattern with a
+/// placeholder that does not start with one, and a `.ftl` path it accepts.
+fn is_matcher_pattern(cached: &CachedKeyPattern, default_ftl_file: &Path) -> bool {
+    cached.pattern.contains('*')
+        && !cached.pattern.starts_with('*')
+        && is_matcher_ftl_path(&cached.ftl_path, default_ftl_file)
+}
+
+/// The keys and patterns of a cached file, as the parse that cached them found them; `None`
+/// when the entry holds anything the matcher refuses in code: a key or variable name that is
+/// not a Fluent identifier, a `.ftl` path outside the locale directory, a key twice.
+///
+/// The cache file comes from the project and may have been made by hand, so its entries are
+/// checked as they are loaded, the only way they enter a run; the writer then trusts the
+/// variables of every key it is given. `default_ftl_file` is the one of the run, which is part
+/// of the cache options.
+pub(super) fn load_cached_file(
+    cached: &CachedPyFile,
+    default_ftl_file: &Path,
+) -> Option<(FastHashMap<String, FluentKey>, Vec<KeyPattern>)> {
     let mut paths = Vec::new();
     let mut keys = FastHashMap::with_capacity_and_hasher(cached.keys.len(), Default::default());
     for cached_key in &cached.keys {
+        if !is_matcher_key(cached_key, default_ftl_file) || keys.contains_key(&cached_key.key) {
+            return None;
+        }
         let key = cached_key_to_fluent_key(cached_key, &mut paths);
         keys.insert(key.key.clone(), key);
     }
-    keys
-}
 
-pub(super) fn cached_file_patterns(cached: &CachedPyFile) -> Vec<KeyPattern> {
-    cached
+    let patterns = cached
         .patterns
         .iter()
-        .map(|cached| KeyPattern {
-            pattern: cached.pattern.clone(),
-            ftl_path: cached.ftl_path.clone(),
-            code_location: CodeLocation {
-                path: cached.code_path.clone(),
-                line: cached.line,
-                column: cached.column,
-            },
+        .map(|cached| {
+            is_matcher_pattern(cached, default_ftl_file).then(|| KeyPattern {
+                pattern: cached.pattern.clone(),
+                ftl_path: cached.ftl_path.clone(),
+                code_location: CodeLocation {
+                    path: cached.code_path.clone(),
+                    line: cached.line,
+                    column: cached.column,
+                },
+            })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+
+    Some((keys, patterns))
 }
 
 pub(super) fn keys_to_cached_file(
@@ -544,6 +591,354 @@ mod tests {
         )
     }
 
+    /// The keys of an entry that must pass the checks of [`load_cached_file`].
+    fn cached_keys(cached: &CachedPyFile) -> FastHashMap<String, FluentKey> {
+        load_cached_file(cached, Path::new("_default.ftl"))
+            .expect("a valid cache entry")
+            .0
+    }
+
+    fn cached_key(key: &str, kwargs: &[&str], ftl_path: &str) -> CachedFluentKey {
+        CachedFluentKey {
+            key: key.to_string(),
+            code_path: PathBuf::from("app.py"),
+            ftl_path: PathBuf::from(ftl_path),
+            kwargs: kwargs.iter().map(ToString::to_string).collect(),
+            source_line: Some(1),
+            source_column: Some(1),
+            kwargs_unknown_line: None,
+            kwargs_unknown_column: None,
+        }
+    }
+
+    fn cached_pattern(pattern: &str, ftl_path: &str) -> CachedKeyPattern {
+        CachedKeyPattern {
+            pattern: pattern.to_string(),
+            code_path: PathBuf::from("app.py"),
+            ftl_path: PathBuf::from(ftl_path),
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn entry(keys: Vec<CachedFluentKey>, patterns: Vec<CachedKeyPattern>) -> CachedPyFile {
+        CachedPyFile {
+            size: 1,
+            modified_ns: 2,
+            keys,
+            patterns,
+        }
+    }
+
+    #[test]
+    fn test_load_cached_file_refuses_what_the_matcher_refuses() {
+        let default = Path::new("_default.ftl");
+        let loads = |keys: Vec<CachedFluentKey>, patterns: Vec<CachedKeyPattern>| {
+            load_cached_file(&entry(keys, patterns), default).is_some()
+        };
+        let good_key = || cached_key("hello", &["name"], "_default.ftl");
+
+        // What the matcher gives: the default file, or a `_path=` it accepts as it resolves.
+        for path in [
+            "_default.ftl",
+            "menu.ftl",
+            "pages/menu.ftl",
+            "pages\\menu.ftl",
+            "pages/_default.ftl",
+            "pages/.shown.ftl",
+        ] {
+            assert!(
+                loads(
+                    vec![good_key(), cached_key("other", &["a", "b-c", "d_e"], path)],
+                    vec![cached_pattern("menu-*", path), cached_pattern("a*b*", path)],
+                ),
+                "{path:?}"
+            );
+        }
+        assert!(loads(vec![], vec![]));
+
+        for name in [
+            "_x",
+            "імя",
+            "a\nb",
+            "a\nb = injected",
+            "",
+            "_path",
+            "1a",
+            "a b",
+        ] {
+            assert!(
+                !loads(
+                    vec![
+                        good_key(),
+                        cached_key("count", &["ok", name], "_default.ftl")
+                    ],
+                    vec![]
+                ),
+                "variable {name:?}"
+            );
+        }
+        for key in ["", "-term", "_x", "ключ", "a b", "a\nb = injected", "a.b"] {
+            assert!(
+                !loads(
+                    vec![good_key(), cached_key(key, &[], "_default.ftl")],
+                    vec![]
+                ),
+                "key {key:?}"
+            );
+        }
+        for path in [
+            "../escape.ftl",
+            "pages/../../escape.ftl",
+            "/etc/escape.ftl",
+            "\\escape.ftl",
+            "C:/escape.ftl",
+            "menu.ftl:stream",
+            "menu.txt",
+            "menu",
+            ".hidden/menu.ftl",
+            "pages./menu.ftl",
+            "pages /menu.ftl",
+            "menu\n.ftl",
+        ] {
+            assert!(
+                !loads(vec![good_key(), cached_key("menu", &[], path)], vec![]),
+                "key path {path:?}"
+            );
+            assert!(
+                !loads(vec![good_key()], vec![cached_pattern("menu-*", path)]),
+                "pattern path {path:?}"
+            );
+        }
+        for pattern in ["*", "*-menu", "menu", ""] {
+            assert!(
+                !loads(
+                    vec![good_key()],
+                    vec![cached_pattern(pattern, "_default.ftl")]
+                ),
+                "pattern {pattern:?}"
+            );
+        }
+
+        // One file gives each key once.
+        assert!(!loads(vec![good_key(), good_key()], vec![]));
+    }
+
+    /// Every entry a parse of the code caches is loaded back as it was found.
+    #[test]
+    fn test_load_cached_file_accepts_what_the_matcher_finds() {
+        let temp = TempDir::new().unwrap();
+        let code = temp.path().join("code");
+        fs::create_dir_all(code.join("pkg")).unwrap();
+        fs::write(
+            code.join("app.py"),
+            "i18n.get(\"hello\", name=1, b_c=2, Ok3=3)\n\
+             i18n.menu.title(count=1)\n\
+             i18n.get(\"in-dir\", _path=\"pages\")\n\
+             i18n.get(\"in-file\", _path=\"./pages//menu.ftl\")\n\
+             i18n.get(\"backslash\", _path=\"pages\\\\deep\\\\b.ftl\")\n\
+             i18n.get(\"shown\", _path=\".shown.ftl\")\n\
+             i18n.get(f\"item-{x}-name\", _path=\"items.ftl\")\n\
+             i18n.get(\"spread\", **kwargs)\n",
+        )
+        .unwrap();
+        fs::write(code.join("pkg").join("mod.py"), "i18n.other(x=1)\n").unwrap();
+        let cache_dir = temp.path().join("cache");
+
+        let run = || {
+            crate::ftl::code_extractor::extract_fluent_keys(
+                &code,
+                FastHashSet::from_iter(["i18n".to_string()]),
+                FastHashSet::default(),
+                &FastHashSet::default(),
+                FastHashSet::default(),
+                FastHashSet::default(),
+                Path::new("_default.ftl"),
+                true,
+                Some(&cache_dir),
+                false,
+            )
+            .unwrap()
+        };
+        let parsed = run();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+        let cache = load_cache(
+            &cache_file_path(Some(&cache_dir)),
+            &options("_default.ftl"),
+            false,
+        );
+        assert_eq!(cache.files.len(), 2);
+        let mut loaded_keys = FastHashMap::default();
+        let mut loaded_patterns = Vec::new();
+        for file in cache.files.values() {
+            let (keys, patterns) =
+                load_cached_file(file, Path::new("_default.ftl")).expect("an entry `ftl` wrote");
+            loaded_keys.extend(keys);
+            loaded_patterns.extend(patterns);
+        }
+        let summary = |keys: &FastHashMap<String, FluentKey>| {
+            let mut summary = keys
+                .values()
+                .map(|key| {
+                    (
+                        key.key.clone(),
+                        key.path.as_ref().clone(),
+                        kwargs_from_key(key),
+                    )
+                })
+                .collect::<Vec<_>>();
+            summary.sort();
+            summary
+        };
+        assert_eq!(summary(&loaded_keys), summary(&parsed.keys));
+        assert_eq!(loaded_keys.len(), 8);
+        assert_eq!(loaded_patterns, parsed.patterns);
+
+        // The second run takes everything from the cache, and finds the same.
+        let cached = run();
+        assert_eq!(summary(&cached.keys), summary(&parsed.keys));
+        assert_eq!(cached.patterns, parsed.patterns);
+    }
+
+    /// The entry of the one cached file whose path ends with `name`.
+    fn entry_mut<'c>(cache: &'c mut CacheFile, name: &str) -> &'c mut CachedPyFile {
+        cache
+            .files
+            .iter_mut()
+            .find(|(path, _)| path.ends_with(name))
+            .unwrap()
+            .1
+    }
+
+    /// An `extract` configuration with the cache in `root/cache`, for the code in `root/code`
+    /// and the locale `en` in `root/locales`.
+    fn extract_config(root: &Path) -> crate::ftl::ftl_extractor::ExtractConfig {
+        use crate::ftl::consts::{
+            CommentsKeyModes, DEFAULT_EXCLUDE_DIRS, DEFAULT_I18N_KEYS, DEFAULT_IGNORE_ATTRIBUTES,
+            DEFAULT_IGNORE_KWARGS, LineEndings,
+        };
+        crate::ftl::ftl_extractor::ExtractConfig {
+            code_path: root.join("code"),
+            locales_path: root.join("locales"),
+            languages: vec!["en".to_string()],
+            i18n_keys: DEFAULT_I18N_KEYS.clone(),
+            i18n_keys_prefix: FastHashSet::default(),
+            exclude_dirs: DEFAULT_EXCLUDE_DIRS.clone(),
+            ignore_attributes: DEFAULT_IGNORE_ATTRIBUTES.clone(),
+            ignore_kwargs: DEFAULT_IGNORE_KWARGS.clone(),
+            default_ftl_file: PathBuf::from("_default.ftl"),
+            comment_keys_mode: CommentsKeyModes::Comment,
+            line_endings: LineEndings::Default,
+            dry_run: false,
+            diff: false,
+            cache: true,
+            cache_path: Some(root.join("cache")),
+            clear_cache: false,
+            allow_parse_errors: false,
+            leak_memory: false,
+        }
+    }
+
+    /// A crafted cache entry for a file of the right size and modification time, so it is
+    /// taken as up to date, never brings into a `.ftl` file anything the code does not have:
+    /// whatever variable name, key name or path it holds, the file is read again. The entry
+    /// of another file, which is valid, is still used.
+    #[test]
+    fn test_a_crafted_cache_entry_writes_only_what_the_code_has() {
+        type Tamper = Box<dyn Fn(&mut CachedFluentKey)>;
+        let tamper_kwargs = |kwargs: &[&str]| {
+            let kwargs = kwargs.iter().map(ToString::to_string).collect::<Vec<_>>();
+            move |key: &mut CachedFluentKey| key.kwargs = kwargs.clone()
+        };
+        let cases: Vec<(&str, Tamper)> = vec![
+            ("variable `_x`", Box::new(tamper_kwargs(&["_x"]))),
+            (
+                "variable `name` and `_x`",
+                Box::new(tamper_kwargs(&["name", "_x"])),
+            ),
+            ("non-ASCII variable", Box::new(tamper_kwargs(&["імя"]))),
+            (
+                "line break in a variable",
+                Box::new(tamper_kwargs(&["name }\ninjected = { $x"])),
+            ),
+            (
+                "line break in the key",
+                Box::new(|key: &mut CachedFluentKey| key.key = "hello\ninjected = x".to_string()),
+            ),
+            (
+                "non-ASCII key",
+                Box::new(|key: &mut CachedFluentKey| key.key = "привіт".to_string()),
+            ),
+            (
+                "path out of the locale",
+                Box::new(|key: &mut CachedFluentKey| {
+                    key.ftl_path = PathBuf::from("../escape.ftl");
+                }),
+            ),
+        ];
+
+        for (case, tamper) in cases {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let config = extract_config(root);
+            fs::create_dir_all(&config.code_path).unwrap();
+            fs::create_dir_all(config.locales_path.join("en")).unwrap();
+            fs::write(
+                config.code_path.join("app.py"),
+                "i18n.get(\"hello\", name=1)\n",
+            )
+            .unwrap();
+            fs::write(config.code_path.join("other.py"), "i18n.get(\"other\")\n").unwrap();
+
+            crate::ftl::ftl_extractor::extract(config.clone()).unwrap();
+            let default_file = config.locales_path.join("en").join("_default.ftl");
+            let written = fs::read_to_string(&default_file).unwrap();
+            assert_eq!(written, "hello = hello{ $name }\nother = other\n", "{case}");
+
+            // The entry of `app.py` is crafted. The one of `other.py` names a key its code does
+            // not have, which shows whether it was used.
+            let cache_path = cache_file_path(config.cache_path.as_deref());
+            let options = cache_options(
+                &config.i18n_keys,
+                &config.i18n_keys_prefix,
+                &config.ignore_attributes,
+                &config.ignore_kwargs,
+                &config.exclude_dirs,
+                &config.default_ftl_file,
+            );
+            let mut cache = load_cache(&cache_path, &options, false);
+            tamper(&mut entry_mut(&mut cache, "/app.py").keys[0]);
+            entry_mut(&mut cache, "/other.py").keys[0].key = "from-cache".to_string();
+            save_cache(&cache_path, &cache);
+            // A fresh `.ftl` file, so the run writes whatever keys it ends up with.
+            fs::remove_file(&default_file).unwrap();
+
+            crate::ftl::ftl_extractor::extract(config.clone())
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+
+            assert_eq!(
+                fs::read_to_string(&default_file).unwrap(),
+                "from-cache = from-cache\nhello = hello{ $name }\n",
+                "{case}"
+            );
+            assert!(!root.join("escape.ftl").exists(), "{case}");
+            assert!(!root.join("locales").join("escape.ftl").exists(), "{case}");
+
+            // The crafted entry was replaced by what the code has, as for a changed file.
+            let cache = load_cache(&cache_path, &options, false);
+            let (path, app) = cache
+                .files
+                .iter()
+                .find(|(path, _)| path.ends_with("/app.py"))
+                .unwrap();
+            let (keys, _) = load_cached_file(app, &config.default_ftl_file)
+                .unwrap_or_else(|| panic!("{case}: {path} is still crafted"));
+            assert_eq!(keys.len(), 1, "{case}");
+            assert_eq!(kwargs_from_key(&keys["hello"]), vec!["name"], "{case}");
+        }
+    }
+
     fn term_key() -> FluentKey {
         FluentKey::new(
             Arc::new(PathBuf::from("app.py")),
@@ -610,7 +1005,7 @@ mod tests {
         assert_eq!(loaded_file.size, 123);
         assert_eq!(loaded_file.modified_ns, 456);
 
-        let loaded_keys = cached_file_to_keys(loaded_file);
+        let loaded_keys = cached_keys(loaded_file);
         let loaded_key = loaded_keys.get("hello").unwrap();
         assert_eq!(loaded_key.path.as_ref(), &PathBuf::from("_default.ftl"));
 
@@ -625,7 +1020,7 @@ mod tests {
         keys.insert(key.key.clone(), key);
 
         let cached_file = keys_to_cached_file(1, 2, &keys, &[]);
-        let loaded_keys = cached_file_to_keys(&cached_file);
+        let loaded_keys = cached_keys(&cached_file);
 
         let loaded = loaded_keys.get("brand").unwrap();
         let FluentEntry::Message(message) = loaded.entry.as_ref() else {
@@ -724,7 +1119,7 @@ mod tests {
         keys.insert(key.key.clone(), key);
 
         let cached_file = keys_to_cached_file(1, 2, &keys, &[]);
-        let loaded = cached_file_to_keys(&cached_file);
+        let loaded = cached_keys(&cached_file);
 
         assert_eq!(loaded["hello"].kwargs_unknown, expected);
 
@@ -734,7 +1129,7 @@ mod tests {
             &FastHashMap::from_iter([("k".to_string(), fluent_key())]),
             &[],
         );
-        assert_eq!(cached_file_to_keys(&plain)["hello"].kwargs_unknown, None);
+        assert_eq!(cached_keys(&plain)["hello"].kwargs_unknown, None);
     }
 
     #[test]
@@ -766,7 +1161,7 @@ mod tests {
 
         for (key, expected) in [(double_star_only, true), (explicit, false)] {
             let keys = FastHashMap::from_iter([(key.key.clone(), key)]);
-            let loaded = cached_file_to_keys(&keys_to_cached_file(1, 2, &keys, &[]));
+            let loaded = cached_keys(&keys_to_cached_file(1, 2, &keys, &[]));
             assert_eq!(loaded["hello"].kept_call_has_double_star(), expected);
         }
     }

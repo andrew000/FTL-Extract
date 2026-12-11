@@ -43,10 +43,8 @@ exception: they are not treated as vulnerabilities.
 
 ## Known limitations
 
-The time `ftl extract` takes grows with the square of the input in two cases, and neither is fixed
-yet. One is Python f-strings nested inside each other: about 2 seconds at 40 000 levels, a file of
-200 KB, and 8 seconds at 80 000; `ftl check` and `ftl rename` are slowed the same way when they
-parse that code. The other is a chain of messages that each reference the next, when the code uses
-every message of the chain: about 2 seconds for 5 000 messages and 10 seconds for 10 000. Both are a
-slowdown, not a crash, and until they are fixed a report of either is not treated as a
+The time `ftl extract` takes grows with the square of the input for Python f-strings nested inside
+each other, and that is not fixed yet: about 2 seconds at 40 000 levels, a file of 200 KB, and 8
+seconds at 80 000; `ftl check` and `ftl rename` are slowed the same way when they parse that code.
+It is a slowdown, not a crash, and until it is fixed a report of it is not treated as a
 vulnerability.

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `ftl extract` took time that grows with the square of a chain of messages that each reference the next, when the
+  code uses every message of it: about 2 seconds for 5 000 messages and 10 seconds for 10 000. One key at a time, the
+  rest of the chain was read again for every key. Now the variables and the references of all the keys of a locale
+  are worked out together, reading each message once, and the variables of a message are gathered only up to one
+  more than the call passes, since past that the message differs from the call anyway. This was listed under "Known
+  limitations" in `SECURITY.md`; it is removed from there.
+
+### Performance
+
+- `ftl extract` no longer walks every message in use a second time to find what its attributes reference. That
+  comes from the same single reading of the locale as the variables, and a message of text and `{ $variables }`
+  without attributes is not read beyond the comparison of its variables.
+
 ## 0.13.1 — 2026-12-11
 
 This is a security release. It holds breaking changes although it is a patch version, and that is on purpose:

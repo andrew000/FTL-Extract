@@ -15,7 +15,7 @@ use crate::ftl::ftl_path;
 use crate::ftl::matcher::{FluentEntry, FluentKey};
 use crate::ftl::process::commentator::comment_ftl_key;
 use crate::ftl::process::kwargs_extractor::{
-    extend_with_attribute_dependencies, extract_kwargs_without, simple_message_variables,
+    ReferenceGraph, extract_kwargs_without, simple_message_variables,
 };
 use crate::ftl::process::serializer::generate_ftl;
 use crate::ftl::utils::{ExtractionStatistics, FastHashMap, FastHashSet, FtlFileDiff};
@@ -320,38 +320,209 @@ fn code_args(fluent_key: &FluentKey) -> Option<SmallVec<[&str; 8]>> {
     )
 }
 
-/// Whether the stored entry needs exactly the variables `code_args` (each name once).
+/// Whether a stored message needs exactly the variables `code_args` (each name once in both);
+/// `code_args` is `None` for a key called with `**kwargs`, which is never a mismatch.
+fn same_variables(stored_args: &[&str], code_args: Option<&SmallVec<[&str; 8]>>) -> bool {
+    code_args.is_none_or(|code_args| {
+        stored_args.len() == code_args.len()
+            && if stored_args.len() <= 16 {
+                code_args.iter().all(|name| stored_args.contains(name))
+            } else {
+                let stored_args: FastHashSet<&str> = stored_args.iter().copied().collect();
+                code_args.iter().all(|name| stored_args.contains(name))
+            }
+    })
+}
+
+/// How a stored message used by the code is compared with it.
+enum StoredVariables<'a> {
+    /// Text and `{ $name }` placeables only: its variables, read directly.
+    Simple(SmallVec<[&'a str; 8]>),
+    /// Anything else: the index of its value in the [`ReferenceGraph`].
+    Walked(usize),
+}
+
+/// What the stored messages of a locale need and reference.
+struct StoredReferences<'c> {
+    /// The keys found in code, where they are stored, whose stored message needs other
+    /// variables than the code passes, in the order of `same_path`.
+    kwargs_mismatches: Vec<(&'c String, &'c FluentKey)>,
+    /// The messages in use through references: kept although the code never names them.
+    depend_keys: FastHashSet<String>,
+}
+
+/// Compares the variables of the keys found in code where they are stored (`same_path`: key,
+/// key found in code, stored message) and finds the messages that the keys in use reference,
+/// adding the keys whose variables changed to `replaced`. `kept_unnamed` are the stored keys
+/// the code does not name but which are kept anyway, sorted by name.
 ///
-/// A stored message of text and `{ $name }` placeables only is compared directly; any other
-/// entry is walked with [`extract_kwargs`], which also records the messages it references,
-/// treating those in `removed` as absent. `code_args` is `None` for a key called with
-/// `**kwargs`: such an entry is still walked for its references but is never a mismatch.
-fn stored_kwargs_match(
-    stored_key: &FluentKey,
-    code_args: Option<&SmallVec<[&str; 8]>>,
-    stored_terms: &FastHashMap<String, FluentKey>,
-    stored_fluent_keys: &FastHashMap<String, FluentKey>,
-    removed: &FastHashSet<&str>,
-    depend_keys: &mut FastHashSet<String>,
-) -> Result<bool> {
-    if let Some(stored_args) = simple_message_variables(stored_key) {
-        return Ok(code_args.is_none_or(|code_args| {
-            stored_args.len() == code_args.len()
-                && code_args.iter().all(|name| stored_args.contains(name))
-        }));
+/// A reference to a message in `replaced` is an unknown reference: at first only to a key whose
+/// `_path` changed, and once every key found in code has been compared, also to a key whose
+/// variables changed. An unknown reference reached from a key in use is an error, the one
+/// [`extract_kwargs_without`] gives for the first such key in `same_path`, then in
+/// `kept_unnamed`.
+///
+/// Every pattern this needs is read once, into one [`ReferenceGraph`] for all the keys, and a
+/// message of text and variables only is not read into it at all.
+fn resolve_stored_references<'c, 's>(
+    same_path: &[(&'c String, &'c FluentKey, &'s FluentKey)],
+    kept_unnamed: &[(&'s String, Option<&KeyPattern>)],
+    stored_fluent_keys: &'s FastHashMap<String, FluentKey>,
+    stored_terms: &'s FastHashMap<String, FluentKey>,
+    replaced: &mut FastHashSet<&'c str>,
+) -> Result<StoredReferences<'c>> {
+    let mut graph = ReferenceGraph::new(stored_fluent_keys, stored_terms);
+    let unknown_reference = |stored_key: &FluentKey, removed: &FastHashSet<&str>| {
+        let walked = extract_kwargs_without(
+            stored_key,
+            stored_terms,
+            stored_fluent_keys,
+            removed,
+            &mut FastHashSet::default(),
+        );
+        debug_assert!(
+            walked.is_err(),
+            "`{}` reaches no unknown reference",
+            stored_key.key
+        );
+        walked.err().unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "Message `{}` in {} references an unknown entry",
+                stored_key.key,
+                stored_key.path.display()
+            )
+        })
+    };
+
+    // The messages walked for their variables, whose references are kept.
+    let mut formatted: Vec<usize> = Vec::new();
+    let stored_variables: Vec<StoredVariables<'s>> = same_path
+        .iter()
+        .map(|(_, _, stored_key)| {
+            if let Some(stored_args) = simple_message_variables(stored_key) {
+                return StoredVariables::Simple(stored_args);
+            }
+            match graph.message_value(&stored_key.key) {
+                Some(index) => {
+                    formatted.push(index);
+                    StoredVariables::Walked(index)
+                }
+                // Not a message, which has no variables; the stored keys are all messages.
+                None => StoredVariables::Simple(SmallVec::new()),
+            }
+        })
+        .collect();
+    // A call with `**kwargs` can pass any variable, so such a key is never a mismatch, but what
+    // its message references is kept all the same. For the others, the variables of a walked
+    // message are wanted only up to one more than the call passes: past that, it differs.
+    let calls: Vec<Option<SmallVec<[&str; 8]>>> = same_path
+        .iter()
+        .map(|(_, fluent_key, _)| code_args(fluent_key))
+        .collect();
+    let wanted: Vec<(usize, usize)> = stored_variables
+        .iter()
+        .zip(&calls)
+        .filter_map(|(stored, call)| match (stored, call) {
+            (StoredVariables::Walked(index), Some(call)) => Some((*index, call.len())),
+            _ => None,
+        })
+        .collect();
+    let reaches_unknown = if formatted.is_empty() {
+        Vec::new()
+    } else {
+        graph.reaches_unknown(replaced)
+    };
+    let mut variables = graph.variables_within(&wanted).into_iter();
+
+    let mut kwargs_mismatches = Vec::new();
+    for (((key, fluent_key, stored_key), stored), call) in
+        same_path.iter().zip(&stored_variables).zip(&calls)
+    {
+        let matches = match (stored, call) {
+            (StoredVariables::Simple(stored_args), _) => same_variables(stored_args, call.as_ref()),
+            (StoredVariables::Walked(index), _) if reaches_unknown[*index] => {
+                return Err(unknown_reference(stored_key, replaced));
+            }
+            (StoredVariables::Walked(_), None) => true,
+            (StoredVariables::Walked(_), Some(_)) => match variables.next().flatten() {
+                Some(stored_args) => same_variables(&stored_args, call.as_ref()),
+                // More variables than the call passes.
+                None => false,
+            },
+        };
+
+        if !matches {
+            // The message opted out of the kwargs comparison with `# ftl-extract: ignore kwargs`.
+            if marker_ignores(stored_key, "kwargs") {
+                debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");
+                continue;
+            }
+            kwargs_mismatches.push((*key, *fluent_key));
+        }
+    }
+    replaced.extend(kwargs_mismatches.iter().map(|(key, _)| key.as_str()));
+
+    // The keys kept without being named are walked like the keys in use.
+    let kept_values: Vec<Option<usize>> = kept_unnamed
+        .iter()
+        .map(|(key, _)| {
+            let stored_key = &stored_fluent_keys[key.as_str()];
+            if simple_message_variables(stored_key).is_some() {
+                return None;
+            }
+            let index = graph.message_value(key)?;
+            formatted.push(index);
+            Some(index)
+        })
+        .collect();
+    let reaches_unknown = if kept_values.iter().any(Option::is_some) {
+        graph.reaches_unknown(replaced)
+    } else {
+        Vec::new()
+    };
+    for ((key, pattern), value) in kept_unnamed.iter().zip(kept_values) {
+        match pattern {
+            Some(pattern) => debug!(
+                target: "extractor::ftl",
+                "key \"{key}\" is kept: matches f-string key `{}` at {}",
+                pattern.pattern,
+                pattern.code_location
+            ),
+            None => debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale"),
+        }
+        if value.is_some_and(|index| reaches_unknown[index]) {
+            return Err(unknown_reference(
+                &stored_fluent_keys[key.as_str()],
+                replaced,
+            ));
+        }
     }
 
-    let stored_args = extract_kwargs_without(
-        stored_key,
-        stored_terms,
-        stored_fluent_keys,
-        removed,
+    // What the keys in use reference from their attributes is in use too, as `ftl check` sees
+    // it. A message of text and variables without attributes references nothing.
+    let in_use = same_path
+        .iter()
+        .zip(&stored_variables)
+        .filter(|((_, _, stored_key), stored)| {
+            matches!(stored, StoredVariables::Walked(_)) || has_attributes(stored_key)
+        })
+        .map(|((_, _, stored_key), _)| stored_key.key.as_str())
+        .chain(kept_unnamed.iter().map(|(key, _)| key.as_str()));
+    let depend_keys = graph
+        .messages_in_use(&formatted, in_use, replaced)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    Ok(StoredReferences {
+        kwargs_mismatches,
         depend_keys,
-    )?;
-    Ok(code_args.is_none_or(|code_args| {
-        stored_args.len() == code_args.len()
-            && code_args.iter().all(|name| stored_args.contains(*name))
-    }))
+    })
+}
+
+/// Whether the stored entry is a message with attributes.
+fn has_attributes(stored_key: &FluentKey) -> bool {
+    matches!(stored_key.entry.as_ref(), FluentEntry::Message(message) if !message.attributes.is_empty())
 }
 
 /// Whether the stored entry carries a `# ftl-extract: ignore ...` marker covering `check`.
@@ -569,40 +740,6 @@ fn process_language(
         }
     }
 
-    // Compare Key Kwargs
-    let mut depend_keys: FastHashSet<String> = FastHashSet::default();
-    let mut kwargs_mismatches: Vec<&str> = Vec::new();
-    // The stored messages the code uses where they are stored.
-    let mut used_stored: Vec<&str> = Vec::with_capacity(same_path.len());
-
-    for (key, fluent_key, stored_key) in same_path {
-        used_stored.push(key);
-        // Checked for every key: this is what records the messages the stored message
-        // references, so they are not treated as stale. A call with `**kwargs` can pass any
-        // variable, so such a key is never a mismatch.
-        let matches = stored_kwargs_match(
-            stored_key,
-            code_args(fluent_key).as_ref(),
-            &stored_terms,
-            &stored_fluent_keys,
-            &replaced,
-            &mut depend_keys,
-        )?;
-
-        if !matches {
-            // The message opted out of the kwargs comparison with `# ftl-extract: ignore kwargs`.
-            if marker_ignores(stored_key, "kwargs") {
-                debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");
-                continue;
-            }
-            kwargs_mismatches.push(key);
-            keys_to_add.insert(key.clone(), fluent_key.clone());
-            *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
-            *statistics.ftl_keys_updated.get_mut(lang).unwrap() += 1;
-        }
-    }
-    replaced.extend(kwargs_mismatches);
-
     // Stored keys the code never names but which opted out of the stale check with
     // `# ftl-extract: ignore stale`, or which an f-string key in the code may build, are treated
     // as if the code used them: kept, and walked so that the messages they reference are kept
@@ -624,47 +761,27 @@ fn process_language(
         })
         .collect();
     kept_unnamed.sort_by_key(|(key, _)| *key);
-    for (key, pattern) in &kept_unnamed {
-        match pattern {
-            Some(pattern) => debug!(
-                target: "extractor::ftl",
-                "key \"{key}\" is kept: matches f-string key `{}` at {}",
-                pattern.pattern,
-                pattern.code_location
-            ),
-            None => debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale"),
-        }
-        extract_kwargs_without(
-            &stored_fluent_keys[key.as_str()],
-            &stored_terms,
-            &stored_fluent_keys,
-            &replaced,
-            &mut depend_keys,
-        )?;
+
+    // Compare Key Kwargs, and find what the keys in use reference.
+    let StoredReferences {
+        kwargs_mismatches,
+        depend_keys,
+    } = resolve_stored_references(
+        &same_path,
+        &kept_unnamed,
+        &stored_fluent_keys,
+        &stored_terms,
+        &mut replaced,
+    )?;
+    for (key, fluent_key) in kwargs_mismatches {
+        keys_to_add.insert(key.clone(), fluent_key.clone());
+        *statistics.ftl_keys_commented.get_mut(lang).unwrap() += 1;
+        *statistics.ftl_keys_updated.get_mut(lang).unwrap() += 1;
     }
     let kept_unnamed: FastHashSet<String> = kept_unnamed
         .into_iter()
         .map(|(key, _)| key.clone())
         .collect();
-
-    // What a kept message references from an attribute is in use too, as `ftl check` sees it.
-    // The walks above follow a message the way formatting it does, without its own attributes,
-    // because those do not count for its variables.
-    let reached: Vec<&str> = depend_keys
-        .iter()
-        .filter_map(|key| stored_fluent_keys.get_key_value(key.as_str()))
-        .map(|(key, _)| key.as_str())
-        .collect();
-    extend_with_attribute_dependencies(
-        used_stored
-            .into_iter()
-            .chain(kept_unnamed.iter().map(String::as_str))
-            .chain(reached),
-        &stored_terms,
-        &stored_fluent_keys,
-        &replaced,
-        &mut depend_keys,
-    );
 
     // Replaced keys and obsolete keys (stored but neither in code nor needed) are moved out to
     // be commented.
@@ -3106,5 +3223,684 @@ i18n.get("nested", _path="pages/main.ftl")
                 .starts_with("Failed to write 1 .ftl file for locale `en`"),
             "{error}"
         );
+    }
+
+    use crate::ftl::process::kwargs_extractor::one_by_one::extend_with_attribute_dependencies;
+    use crate::ftl::process::kwargs_extractor::{extract_kwargs, pattern_reads, variable_pairs};
+
+    /// Whether the stored entry needs exactly the variables `code_args`, walking it with
+    /// [`extract_kwargs_without`], which records what it references: how `extract` compared a
+    /// key before [`ReferenceGraph`].
+    fn stored_kwargs_match(
+        stored_key: &FluentKey,
+        code_args: Option<&SmallVec<[&str; 8]>>,
+        stored_terms: &FastHashMap<String, FluentKey>,
+        stored_fluent_keys: &FastHashMap<String, FluentKey>,
+        removed: &FastHashSet<&str>,
+        depend_keys: &mut FastHashSet<String>,
+    ) -> Result<bool> {
+        if let Some(stored_args) = simple_message_variables(stored_key) {
+            return Ok(code_args.is_none_or(|code_args| {
+                stored_args.len() == code_args.len()
+                    && code_args.iter().all(|name| stored_args.contains(name))
+            }));
+        }
+
+        let stored_args = extract_kwargs_without(
+            stored_key,
+            stored_terms,
+            stored_fluent_keys,
+            removed,
+            depend_keys,
+        )?;
+        Ok(code_args.is_none_or(|code_args| {
+            stored_args.len() == code_args.len()
+                && code_args.iter().all(|name| stored_args.contains(*name))
+        }))
+    }
+
+    /// [`resolve_stored_references`] as `extract` did it before [`ReferenceGraph`]: every key
+    /// walked on its own, and then every key in use walked once more for its attributes.
+    fn resolve_stored_references_one_by_one<'c, 's>(
+        same_path: &[(&'c String, &'c FluentKey, &'s FluentKey)],
+        kept_unnamed: &[(&'s String, Option<&KeyPattern>)],
+        stored_fluent_keys: &'s FastHashMap<String, FluentKey>,
+        stored_terms: &'s FastHashMap<String, FluentKey>,
+        replaced: &mut FastHashSet<&'c str>,
+    ) -> Result<StoredReferences<'c>> {
+        let mut depend_keys: FastHashSet<String> = FastHashSet::default();
+        let mut kwargs_mismatches = Vec::new();
+        let mut used_stored: Vec<&str> = Vec::with_capacity(same_path.len());
+
+        for &(key, fluent_key, stored_key) in same_path {
+            used_stored.push(key);
+            let matches = stored_kwargs_match(
+                stored_key,
+                code_args(fluent_key).as_ref(),
+                stored_terms,
+                stored_fluent_keys,
+                replaced,
+                &mut depend_keys,
+            )?;
+            if !matches {
+                if marker_ignores(stored_key, "kwargs") {
+                    continue;
+                }
+                kwargs_mismatches.push((key, fluent_key));
+            }
+        }
+        replaced.extend(kwargs_mismatches.iter().map(|(key, _)| key.as_str()));
+
+        for (key, _) in kept_unnamed {
+            extract_kwargs_without(
+                &stored_fluent_keys[key.as_str()],
+                stored_terms,
+                stored_fluent_keys,
+                replaced,
+                &mut depend_keys,
+            )?;
+        }
+
+        let reached: Vec<&str> = depend_keys
+            .iter()
+            .filter_map(|key| stored_fluent_keys.get_key_value(key.as_str()))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        extend_with_attribute_dependencies(
+            used_stored
+                .into_iter()
+                .chain(kept_unnamed.iter().map(|(key, _)| key.as_str()))
+                .chain(reached),
+            stored_terms,
+            stored_fluent_keys,
+            replaced,
+            &mut depend_keys,
+        );
+
+        Ok(StoredReferences {
+            kwargs_mismatches,
+            depend_keys,
+        })
+    }
+
+    /// The messages and the terms of `source`, keyed as `import_ftl_paths` keys them.
+    fn stored_locale(
+        source: &str,
+    ) -> (
+        FastHashMap<String, FluentKey>,
+        FastHashMap<String, FluentKey>,
+    ) {
+        let resource = match fluent_syntax::parser::parse(source.to_string()) {
+            Ok(resource) => resource,
+            Err((_, errors)) => panic!("{source}\ndoes not parse: {errors:?}"),
+        };
+        let path = Arc::new(PathBuf::from("_default.ftl"));
+        let mut messages = FastHashMap::default();
+        let mut terms = FastHashMap::default();
+        for (position, entry) in resource.body.into_iter().enumerate() {
+            let (map, name, entry) = match entry {
+                fluent_syntax::ast::Entry::Message(message) => (
+                    &mut messages,
+                    message.id.name.clone(),
+                    FluentEntry::Message(message),
+                ),
+                fluent_syntax::ast::Entry::Term(term) => {
+                    (&mut terms, term.id.name.clone(), FluentEntry::Term(term))
+                }
+                fluent_syntax::ast::Entry::Junk { content } => {
+                    panic!("junk in\n{source}\n:{content}")
+                }
+                _ => continue,
+            };
+            let key = FluentKey::new(
+                Arc::new(PathBuf::new()),
+                name.clone(),
+                entry,
+                path.clone(),
+                Some(position),
+            );
+            assert!(map.insert(name, key).is_none(), "defined twice in {source}");
+        }
+        (messages, terms)
+    }
+
+    /// A key found in code, called with `variables`, or with `**kwargs` when `None`.
+    fn code_key(key: &str, variables: Option<&[&str]>) -> FluentKey {
+        let elements = variables
+            .unwrap_or_default()
+            .iter()
+            .map(|name| fluent_syntax::ast::PatternElement::Placeable {
+                expression: fluent_syntax::ast::Expression::Inline(
+                    fluent_syntax::ast::InlineExpression::VariableReference {
+                        id: fluent_syntax::ast::Identifier {
+                            name: (*name).to_string(),
+                        },
+                    },
+                ),
+            })
+            .collect();
+        let mut fluent_key = FluentKey::new(
+            Arc::new(PathBuf::from("app.py")),
+            key.to_string(),
+            FluentEntry::Message(fluent_syntax::ast::Message {
+                id: fluent_syntax::ast::Identifier {
+                    name: key.to_string(),
+                },
+                value: Some(fluent_syntax::ast::Pattern { elements }),
+                attributes: vec![],
+                comment: None,
+            }),
+            Arc::new(PathBuf::from("_default.ftl")),
+            None,
+        );
+        if variables.is_none() {
+            fluent_key.kwargs_unknown = Some(CodeLocation {
+                path: PathBuf::from("app.py"),
+                line: 1,
+                column: 1,
+            });
+        }
+        fluent_key
+    }
+
+    /// Random numbers for the test below, the same on every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        /// One placeable or a word, among `messages` messages and `terms` terms. Message and
+        /// term numbers go one past the last, so some references are to nothing.
+        fn piece(&mut self, messages: usize, terms: usize, out: &mut String) {
+            let message = self.below(messages + 1);
+            let term = self.below(terms + 1);
+            let variable = self.below(8);
+            match self.below(13) {
+                0..=2 => out.push_str("text"),
+                3..=5 => out.push_str(&format!("{{ $v{variable} }}")),
+                6 | 7 => out.push_str(&format!("{{ m{message} }}")),
+                8 => out.push_str(&format!("{{ m{message}.a }}")),
+                9 => out.push_str(&format!("{{ -t{term}($v{variable}) }}")),
+                // A term attribute can only be a selector.
+                10 => out.push_str(&format!(
+                    "{{ -t{term}.a ->\n    [a] {{ $v{variable} }}\n   *[b] {{ m{message} }}\n}}"
+                )),
+                11 => out.push_str(&format!("{{ NUMBER($v{variable}) }}")),
+                _ => out.push_str(&format!(
+                    "{{ $v{variable} ->\n    [a] {{ m{message} }}\n   *[b] {{ $w{variable} }}\n}}"
+                )),
+            }
+        }
+
+        fn pattern(&mut self, messages: usize, terms: usize, out: &mut String) {
+            for _ in 0..1 + self.below(3) {
+                out.push(' ');
+                self.piece(messages, terms, out);
+            }
+        }
+
+        /// A locale of up to ten messages `m0`… and three terms `-t0`…, with attributes `.a`,
+        /// messages without a value, `ignore kwargs` markers, cycles and unknown references.
+        fn locale(&mut self) -> String {
+            let messages = 1 + self.below(10);
+            let terms = self.below(4);
+            let mut source = String::new();
+            for index in 0..messages {
+                if self.below(6) == 0 {
+                    source.push_str("# ftl-extract: ignore kwargs\n");
+                }
+                source.push_str(&format!("m{index} ="));
+                let valueless = self.below(6) == 0;
+                if !valueless {
+                    self.pattern(messages, terms, &mut source);
+                }
+                if valueless || self.below(3) == 0 {
+                    source.push_str("\n    .a =");
+                    self.pattern(messages, terms, &mut source);
+                }
+                source.push('\n');
+            }
+            for index in 0..terms {
+                source.push_str(&format!("-t{index} ="));
+                self.pattern(messages, terms, &mut source);
+                if self.below(2) == 0 {
+                    source.push_str("\n    .a =");
+                    self.pattern(messages, terms, &mut source);
+                }
+                source.push('\n');
+            }
+            source
+        }
+
+        /// The variables of a call: none, a few of those the locale uses, or `**kwargs`.
+        fn call(&mut self) -> Option<Vec<String>> {
+            if self.below(5) == 0 {
+                return None;
+            }
+            let mut variables = Vec::new();
+            for _ in 0..self.below(5) {
+                let prefix = if self.below(2) == 0 { "v" } else { "w" };
+                let variable = format!("{prefix}{}", self.below(8));
+                if !variables.contains(&variable) {
+                    variables.push(variable);
+                }
+            }
+            Some(variables)
+        }
+
+        /// The variables of a call to a message that needs `needed`: exactly those, one fewer,
+        /// one more, or one swapped for another, so that the message needs more variables than
+        /// the call passes, or fewer, as often as the same.
+        fn call_near(&mut self, needed: FastHashSet<String>) -> Vec<String> {
+            let mut variables: Vec<String> = needed.into_iter().collect();
+            variables.sort_unstable();
+            let extra = |random: &mut Self, variables: &[String]| loop {
+                let candidate = format!("v{}", random.below(10));
+                if !variables.contains(&candidate) {
+                    return candidate;
+                }
+            };
+            match self.below(4) {
+                0 => {}
+                1 if !variables.is_empty() => {
+                    let index = self.below(variables.len());
+                    variables.remove(index);
+                }
+                2 if !variables.is_empty() => {
+                    let index = self.below(variables.len());
+                    variables[index] = extra(self, &variables);
+                }
+                _ => {
+                    let added = extra(self, &variables);
+                    variables.push(added);
+                }
+            }
+            variables
+        }
+    }
+
+    /// The graph gives what walking every key on its own gave: the same keys whose variables
+    /// changed, the same messages in use, the same keys counted as replaced, and the same
+    /// error, for the first key that reaches an unknown reference.
+    #[test]
+    fn test_resolve_stored_references_matches_the_walk_one_key_at_a_time() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let (mut errors, mut mismatches, mut kept_by_reference) = (0, 0, 0);
+        let (mut walked_needing_more, mut walked_needing_fewer) = (0, 0);
+        let (mut walked_needing_others, mut walked_matching) = (0, 0);
+        for _ in 0..6000 {
+            let source = random.locale();
+            let (messages, terms) = stored_locale(&source);
+            let mut names: Vec<&String> = messages.keys().collect();
+            names.sort_unstable();
+
+            // Each message is used where it is stored, moved to another file, kept by a marker
+            // or an f-string, or not used at all.
+            let mut code_keys: Vec<FluentKey> = Vec::new();
+            let mut moved: Vec<String> = Vec::new();
+            let mut kept_unnamed: Vec<(&String, Option<&KeyPattern>)> = Vec::new();
+            for &name in &names {
+                match random.below(7) {
+                    0 => moved.push(name.clone()),
+                    1 => kept_unnamed.push((name, None)),
+                    2 => {}
+                    _ => {
+                        // Most calls pass close to what the message needs, when that is known.
+                        let variables = match extract_kwargs(
+                            &messages[name.as_str()],
+                            &terms,
+                            &messages,
+                            &mut FastHashSet::default(),
+                        ) {
+                            Ok(needed) if random.below(4) != 0 => Some(random.call_near(needed)),
+                            _ => random.call(),
+                        };
+                        let variables: Option<Vec<&str>> = variables
+                            .as_ref()
+                            .map(|variables| variables.iter().map(String::as_str).collect());
+                        code_keys.push(code_key(name, variables.as_deref()));
+                    }
+                }
+            }
+            let same_path: Vec<(&String, &FluentKey, &FluentKey)> = code_keys
+                .iter()
+                .map(|code_key| (&code_key.key, code_key, &messages[code_key.key.as_str()]))
+                .collect();
+            let replaced: FastHashSet<&str> = moved.iter().map(String::as_str).collect();
+
+            let mut replaced_one_by_one = replaced.clone();
+            let one_by_one = resolve_stored_references_one_by_one(
+                &same_path,
+                &kept_unnamed,
+                &messages,
+                &terms,
+                &mut replaced_one_by_one,
+            );
+            pattern_reads::take();
+            let mut replaced_together = replaced.clone();
+            let together = resolve_stored_references(
+                &same_path,
+                &kept_unnamed,
+                &messages,
+                &terms,
+                &mut replaced_together,
+            );
+            let reads = pattern_reads::take();
+            assert!(
+                reads.values().all(|&count| count == 1),
+                "a pattern read twice in:\n{source}"
+            );
+
+            match (one_by_one, together) {
+                (Ok(one_by_one), Ok(together)) => {
+                    let keys = |references: &StoredReferences| {
+                        references
+                            .kwargs_mismatches
+                            .iter()
+                            .map(|(key, _)| key.to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        keys(&together),
+                        keys(&one_by_one),
+                        "mismatches in:\n{source}"
+                    );
+                    let sorted = |set: &FastHashSet<String>| {
+                        let mut names = set.iter().cloned().collect::<Vec<_>>();
+                        names.sort_unstable();
+                        names
+                    };
+                    assert_eq!(
+                        sorted(&together.depend_keys),
+                        sorted(&one_by_one.depend_keys),
+                        "depend_keys in:\n{source}"
+                    );
+                    assert_eq!(
+                        replaced_together, replaced_one_by_one,
+                        "replaced in:\n{source}"
+                    );
+                    mismatches += usize::from(!one_by_one.kwargs_mismatches.is_empty());
+                    kept_by_reference += usize::from(one_by_one.depend_keys.iter().any(|key| {
+                        messages.contains_key(key) && !replaced_one_by_one.contains(key.as_str())
+                    }));
+                    // How the walked messages compare with their calls.
+                    for &(_, code_key, stored_key) in &same_path {
+                        let Some(call) = code_args(code_key) else {
+                            continue;
+                        };
+                        if simple_message_variables(stored_key).is_some() {
+                            continue;
+                        }
+                        let needed = extract_kwargs(
+                            stored_key,
+                            &terms,
+                            &messages,
+                            &mut FastHashSet::default(),
+                        )
+                        .unwrap();
+                        let outcome = if needed.len() > call.len() {
+                            &mut walked_needing_more
+                        } else if needed.len() < call.len() {
+                            &mut walked_needing_fewer
+                        } else if call.iter().all(|name| needed.contains(*name)) {
+                            &mut walked_matching
+                        } else {
+                            &mut walked_needing_others
+                        };
+                        *outcome += 1;
+                    }
+                }
+                (Err(one_by_one), Err(together)) => {
+                    assert_eq!(
+                        together.to_string(),
+                        one_by_one.to_string(),
+                        "error in:\n{source}"
+                    );
+                    errors += 1;
+                }
+                (one_by_one, together) => panic!(
+                    "one by one: {:?}, together: {:?}, in:\n{source}",
+                    one_by_one.map(|references| references.depend_keys),
+                    together.map(|references| references.depend_keys)
+                ),
+            }
+        }
+        // Every outcome is well represented, so none of them is compared only in theory.
+        assert!(errors > 300, "{errors} errors");
+        assert!(mismatches > 300, "{mismatches} locales with a mismatch");
+        assert!(
+            kept_by_reference > 300,
+            "{kept_by_reference} locales keeping a reference"
+        );
+        // The walked messages are compared with calls passing fewer variables than they need,
+        // where the graph stops gathering them early, more, other and the same ones.
+        for (outcome, count) in [
+            ("more", walked_needing_more),
+            ("fewer", walked_needing_fewer),
+            ("other", walked_needing_others),
+            ("the same", walked_matching),
+        ] {
+            assert!(
+                count > 300,
+                "{count} walked messages needing {outcome} variables"
+            );
+        }
+    }
+
+    /// The code uses every message of a chain in which each references the next. One at a time,
+    /// the rest of the chain is read again for every key; here every pattern is read once,
+    /// however long the chain.
+    #[test]
+    fn test_resolve_stored_references_reads_each_pattern_of_a_chain_once() {
+        for length in [1_000, 10_000] {
+            let mut source = String::new();
+            for index in 0..length {
+                source.push_str(&format!("k{index} = {{ k{} }}\n", index + 1));
+            }
+            // The end of the chain references its start from an attribute.
+            source.push_str(&format!(
+                "k{length} = End {{ $name }}\n    .title = {{ k0 }}\n"
+            ));
+            let (messages, terms) = stored_locale(&source);
+            let code_keys: Vec<FluentKey> = (0..=length)
+                .map(|index| code_key(&format!("k{index}"), Some(&["name"])))
+                .collect();
+            let same_path: Vec<(&String, &FluentKey, &FluentKey)> = code_keys
+                .iter()
+                .map(|code_key| (&code_key.key, code_key, &messages[code_key.key.as_str()]))
+                .collect();
+
+            pattern_reads::take();
+            let resolved = resolve_stored_references(
+                &same_path,
+                &[],
+                &messages,
+                &terms,
+                &mut FastHashSet::default(),
+            )
+            .unwrap();
+            let reads = pattern_reads::take();
+
+            // The value of every message and the one attribute, each read once.
+            assert_eq!(reads.len(), length + 2);
+            assert_eq!(reads.values().max(), Some(&1));
+            assert!(resolved.kwargs_mismatches.is_empty());
+            assert_eq!(resolved.depend_keys.len(), length + 1);
+        }
+    }
+
+    /// Runs [`resolve_stored_references`] for `calls` (key, variables) against `messages`;
+    /// returns the keys whose variables differ, the messages in use and how many (pattern,
+    /// variable) pairs the graph took up.
+    fn resolve_counting_pairs(
+        messages: &FastHashMap<String, FluentKey>,
+        terms: &FastHashMap<String, FluentKey>,
+        calls: &[(String, Vec<String>)],
+    ) -> (Vec<String>, FastHashSet<String>, usize) {
+        let code_keys: Vec<FluentKey> = calls
+            .iter()
+            .map(|(key, variables)| {
+                let variables: Vec<&str> = variables.iter().map(String::as_str).collect();
+                code_key(key, Some(&variables))
+            })
+            .collect();
+        let same_path: Vec<(&String, &FluentKey, &FluentKey)> = code_keys
+            .iter()
+            .map(|code_key| (&code_key.key, code_key, &messages[code_key.key.as_str()]))
+            .collect();
+        variable_pairs::take();
+        let resolved = resolve_stored_references(
+            &same_path,
+            &[],
+            messages,
+            terms,
+            &mut FastHashSet::default(),
+        )
+        .unwrap();
+        let pairs = variable_pairs::take();
+        let mismatches = resolved
+            .kwargs_mismatches
+            .iter()
+            .map(|(key, _)| key.to_string())
+            .collect();
+        (mismatches, resolved.depend_keys, pairs)
+    }
+
+    /// `k_i = { $v_i } { k_(i+1) }`: `k_i` needs N + 1 − i variables, so the variables of every
+    /// message of the chain together are the square of it. The graph gathers no more of them
+    /// than the calls pass, plus one.
+    #[test]
+    fn test_resolve_stored_references_gathers_no_more_variables_than_the_calls_pass() {
+        let chain = |length: usize| {
+            let mut source = String::new();
+            for index in 0..length {
+                source.push_str(&format!(
+                    "k{index} = {{ $v{index} }} {{ k{} }}\n",
+                    index + 1
+                ));
+            }
+            source.push_str(&format!("k{length} = {{ $v{length} }}\n"));
+            stored_locale(&source)
+        };
+        let keys = |range: std::ops::RangeInclusive<usize>| {
+            range.map(|index| format!("k{index}")).collect::<Vec<_>>()
+        };
+
+        for length in [1_000, 10_000] {
+            let (messages, terms) = chain(length);
+
+            // Every key without variables: every one of them differs.
+            let calls: Vec<(String, Vec<String>)> = keys(0..=length)
+                .into_iter()
+                .map(|key| (key, Vec::new()))
+                .collect();
+            let (mismatches, depend_keys, pairs) =
+                resolve_counting_pairs(&messages, &terms, &calls);
+            assert_eq!(mismatches, keys(0..=length));
+            assert_eq!(depend_keys, keys(1..=length).into_iter().collect());
+            assert!(
+                (length..=2 * (length + 1)).contains(&pairs),
+                "{pairs} pairs for {length}"
+            );
+
+            // Only the start of the chain, without variables.
+            let calls = vec![("k0".to_string(), Vec::new())];
+            let (mismatches, depend_keys, pairs) =
+                resolve_counting_pairs(&messages, &terms, &calls);
+            assert_eq!(mismatches, ["k0"]);
+            assert_eq!(depend_keys, keys(1..=length).into_iter().collect());
+            assert!(
+                (length..=2 * (length + 1)).contains(&pairs),
+                "{pairs} pairs for {length}"
+            );
+        }
+
+        // Every key with exactly the variables it needs. The calls themselves are the square of
+        // the chain here, which at 10 000 messages would be fifty million arguments.
+        for length in [100, 1_000] {
+            let (messages, terms) = chain(length);
+            let calls: Vec<(String, Vec<String>)> = (0..=length)
+                .map(|index| {
+                    let variables = (index..=length).map(|v| format!("v{v}")).collect();
+                    (format!("k{index}"), variables)
+                })
+                .collect();
+            let passed: usize = calls.iter().map(|(_, variables)| variables.len()).sum();
+            let (mismatches, depend_keys, pairs) =
+                resolve_counting_pairs(&messages, &terms, &calls);
+            assert!(mismatches.is_empty(), "{mismatches:?}");
+            assert_eq!(depend_keys, keys(1..=length).into_iter().collect());
+            // Each message's set is gathered once, from its own variable and the set of the next.
+            assert!(
+                (passed - (length + 1)..=2 * (length + 1 + passed)).contains(&pairs),
+                "{pairs} pairs for {length} and {passed} arguments"
+            );
+        }
+    }
+
+    /// A message of text and variables without attributes references nothing, so it is
+    /// compared directly and never read into the graph.
+    #[test]
+    fn test_resolve_stored_references_does_not_read_simple_messages() {
+        let (messages, terms) = stored_locale("a = A { $x }\nb = B\nc = { a } { $y }\n");
+        let code_keys = [
+            code_key("a", Some(&["x"])),
+            code_key("b", Some(&["z"])),
+            code_key("c", Some(&["x", "y"])),
+        ];
+        let same_path: Vec<(&String, &FluentKey, &FluentKey)> = code_keys
+            .iter()
+            .map(|code_key| (&code_key.key, code_key, &messages[code_key.key.as_str()]))
+            .collect();
+
+        for (uses, expected_reads) in [(2, 0), (3, 2)] {
+            pattern_reads::take();
+            let resolved = resolve_stored_references(
+                &same_path[..uses],
+                &[],
+                &messages,
+                &terms,
+                &mut FastHashSet::default(),
+            )
+            .unwrap();
+            let reads = pattern_reads::take();
+
+            // `b` is called with a variable it does not use.
+            let mismatches: Vec<&str> = resolved
+                .kwargs_mismatches
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect();
+            assert_eq!(mismatches, ["b"]);
+            // With `c`, its value and that of `a`, which it references, are read; `b` never is.
+            assert_eq!(reads.len(), expected_reads);
+            let b = match messages["b"].entry.as_ref() {
+                FluentEntry::Message(message) => message.value.as_ref().unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(!reads.contains_key(&std::ptr::from_ref(b).addr()));
+        }
+    }
+
+    /// A chain of references as long as a large locale goes through `extract` without
+    /// overflowing the stack, and changes nothing when the code calls every message right.
+    #[test]
+    fn test_extract_takes_a_chain_of_200_000_references() {
+        const LENGTH: usize = 200_000;
+        let mut code = String::new();
+        let mut ftl = String::new();
+        for index in 0..LENGTH {
+            code.push_str(&format!("i18n.get(\"k{index}\", name=1)\n"));
+            ftl.push_str(&format!("k{index} = {{ k{} }}\n", index + 1));
+        }
+        code.push_str(&format!("i18n.get(\"k{LENGTH}\", name=1)\n"));
+        ftl.push_str(&format!("k{LENGTH} = End {{ $name }}\n"));
+
+        assert_extract_leaves_unchanged(&code, &ftl);
     }
 }

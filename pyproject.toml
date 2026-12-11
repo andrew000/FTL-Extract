@@ -63,5 +63,10 @@ build-frontend = "build[uv]"
 build-verbosity = 0
 
 [tool.cibuildwheel.linux]
-before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+# The Linux wheels are built in a manylinux/musllinux container, which has no Rust: rustup
+# installs the version named in .github/rust-toolchain.txt, the same one the workflows install.
+before-all = [
+    "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain \"$(tr -d '[:space:]' < {project}/.github/rust-toolchain.txt)\"",
+    "$HOME/.cargo/bin/rustc --version",
+]
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }

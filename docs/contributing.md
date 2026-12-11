@@ -37,6 +37,21 @@ For a quick correctness check, run:
 cargo test --workspace
 ```
 
+## Rust version
+
+Any Rust that meets `rust-version` in `Cargo.toml` builds the workspace; cargo refuses an older one. CI and the
+release wheels use one fixed version, named in `.github/rust-toolchain.txt`: the workflows and the `before-all` step
+of the Linux wheel build in `pyproject.toml` install exactly that one. To move CI and the release to another Rust,
+change that line; it must not be lower than `rust-version`. The file is not a `rust-toolchain.toml` on purpose, so
+`cargo` in your checkout keeps using the toolchain you chose.
+
+## Where CI runs the tests
+
+`ci.yml` runs `cargo test --workspace` on every push and pull request on Linux x86_64 (with coverage), Linux
+aarch64, and musl on x86_64 and aarch64; the last three run inside the manylinux or musllinux container that builds
+the wheel. Windows gets only a wheel build and `ftl --version`. macOS tests run when someone starts `macos-test.yml`
+by hand (`gh workflow run macos-test.yml --ref <branch>`).
+
 ## Pull requests
 
 - Add tests next to the code you change.

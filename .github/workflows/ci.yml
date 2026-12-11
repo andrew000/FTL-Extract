@@ -55,15 +55,17 @@ jobs:
         shell: bash
         run: uv sync --no-install-project --group dev
 
-      # The runner images ship a Rust that can lag behind the workspace `rust-version`
-      # (macos-15-intel had 1.98 when 1.100 was required). The Linux wheels get theirs from
-      # rustup inside the container, see `before-all` in pyproject.toml.
-      - name: Install the current stable Rust
+      # The Rust version is set in .github/rust-toolchain.txt and nowhere else; the Rust of the
+      # runner image does not count (macos-15-intel had 1.98 when 1.100 was required). The Linux
+      # wheels install the same version inside the container, see `before-all` in
+      # pyproject.toml.
+      - name: Install the Rust from .github/rust-toolchain.txt
         if: runner.os != 'Linux' || (matrix.arch == 'x86_64' && matrix.libc == 'manylinux')
         shell: bash
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
+          toolchain="$(tr -d '[:space:]' < .github/rust-toolchain.txt)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup default "$toolchain"
           rustc --version
 
       # On Linux, cibuildwheel compiles inside the manylinux/musllinux container, so the
@@ -150,12 +152,22 @@ jobs:
           key: cibw-target-${{ matrix.arch }}-${{ matrix.libc }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: cibw-target-${{ matrix.arch }}-${{ matrix.libc }}-${{ hashFiles('Cargo.lock') }}-
 
+      # `cargo test --workspace` on aarch64 and on musl runs in the container that builds the
+      # wheel, as cibuildwheel's test command: with the Rust that built the wheel, the C
+      # compiler and libc of the image (mimalloc and psm compile C there), natively on the
+      # runner of that architecture. x86_64 manylinux is left out, the `Test` step above runs
+      # the suite there. The test build goes to the cached target directory as well; line
+      # tables instead of full debug info keep that cache small and still give line numbers.
+      # Estimated cost: a debug build of the workspace and the suite, a few minutes per job
+      # with an empty cache and under a minute or two with a warm one, run in parallel with
+      # the other jobs. The release workflow does not run the tests.
       - name: Build, fix and test wheels (Linux manylinux)
         if: runner.os == 'Linux' && matrix.libc == 'manylinux'
         shell: bash
         env:
           CARGO_TARGET_DIR: /host${{ runner.temp }}/cibw-target
           CIBW_ENVIRONMENT_PASS_LINUX: CARGO_TARGET_DIR
+          CIBW_TEST_COMMAND: ${{ matrix.arch != 'x86_64' && 'cd {project} && CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test --workspace' || '' }}
         run: |
           export CIBW_MANYLINUX_$(echo ${{ matrix.arch }} | tr '[:lower:]' '[:upper:]')_IMAGE="quay.io/pypa/manylinux_2_28_${{ matrix.arch }}"
           export CIBW_BUILD="cp314-manylinux_${{ matrix.arch }}"
@@ -175,6 +187,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: /host${{ runner.temp }}/cibw-target
           CIBW_ENVIRONMENT_PASS_LINUX: CARGO_TARGET_DIR
+          CIBW_TEST_COMMAND: "cd {project} && CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test --workspace"
         run: |
           export CIBW_MUSLLINUX_$(echo ${{ matrix.arch }} | tr '[:lower:]' '[:upper:]')_IMAGE="quay.io/pypa/musllinux_1_2_${{ matrix.arch }}"
           export CIBW_BUILD="cp314-musllinux_${{ matrix.arch }}"

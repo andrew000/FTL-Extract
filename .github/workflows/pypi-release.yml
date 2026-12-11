@@ -110,15 +110,18 @@ jobs:
         shell: bash
         run: uv sync --no-install-project --group dev
 
-      # The runner images ship a Rust that can lag behind the workspace `rust-version`
-      # (macos-15-intel had 1.98 when 1.100 was required). The Linux wheels get theirs from
-      # rustup inside the container, see `before-all` in pyproject.toml.
-      - name: Install the current stable Rust
-        if: runner.os != 'Linux'
+      # The Rust version is set in .github/rust-toolchain.txt and nowhere else, so the wheels of
+      # a release are built with a compiler someone chose; the Rust of the runner image does not
+      # count (macos-15-intel had 1.98 when 1.100 was required). The Linux wheels install the
+      # same version inside the container, see `before-all` in pyproject.toml; the Linux x86_64
+      # manylinux job needs it on the host for the wheel it builds from the sdist.
+      - name: Install the Rust from .github/rust-toolchain.txt
+        if: runner.os != 'Linux' || (matrix.arch == 'x86_64' && matrix.libc == 'manylinux')
         shell: bash
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
+          toolchain="$(tr -d '[:space:]' < .github/rust-toolchain.txt)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup default "$toolchain"
           rustc --version
 
       # No cargo cache here, unlike in CI: a restored `target` would become part of what is

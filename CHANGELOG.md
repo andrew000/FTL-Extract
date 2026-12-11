@@ -71,6 +71,15 @@
   to check that the rewritten code still gives the expected keys; before, it was parsed three times. As before, a
   rename that fails any check writes nothing.
 
+### Internal
+
+- The release wheels, CI and the macOS test run are built with the Rust named in `.github/rust-toolchain.txt`
+  (now `1.100.1`), not with whatever `rustup` or the runner image had: the Linux wheels used to get the latest Rust
+  at build time, Windows and macOS `rustup update stable`. Moving to another Rust is a change of that one line.
+  Local builds keep the Rust you have; it only has to meet `rust-version` in `Cargo.toml`.
+- CI runs `cargo test --workspace` on Linux aarch64 and on musl (x86_64 and aarch64) too, inside the container that
+  builds the wheel for that platform. Before, those jobs only built the wheel and ran `ftl --version`.
+
 ## 0.13.1 — 2026-12-11
 
 This is a security release. It holds breaking changes although it is a patch version, and that is on purpose:

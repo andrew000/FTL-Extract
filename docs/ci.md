@@ -61,7 +61,7 @@ repos:
         name: ftl extract
         entry: ftl extract
         language: python
-        additional_dependencies: ["FTL-Extract==0.13.0"]
+        additional_dependencies: ["FTL-Extract==0.13.1"]
         pass_filenames: false
         files: \.(py|ftl)$
 
@@ -69,7 +69,7 @@ repos:
         name: ftl check
         entry: ftl check
         language: python
-        additional_dependencies: ["FTL-Extract==0.13.0"]
+        additional_dependencies: ["FTL-Extract==0.13.1"]
         pass_filenames: false
         files: \.(py|ftl)$
 ```

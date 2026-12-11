@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 — 2026-12-11
 
 This is a security release. It holds breaking changes although it is a patch version, and that is on purpose:
 the fixes have to reach those who pinned `~=0.13.0`. If CI fails after the update, the cause is most likely one of

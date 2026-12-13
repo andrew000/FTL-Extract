@@ -69,7 +69,8 @@
 
 - `ftl extract` no longer walks every message in use a second time to find what its attributes reference. That
   comes from the same single reading of the locale as the variables, and a message of text and `{ $variables }`
-  without attributes is not read beyond the comparison of its variables.
+  without attributes is not read beyond the comparison of its variables: it is compared with its call on the spot,
+  as in 0.13.0, and for a locale of such messages nothing else is built or kept.
 - `ftl extract` no longer checks the variable names of every message of every locale before writing. The names
   of a key found in code are checked by the matcher (`invalid-kwarg`), those read from `.ftl` files by the parser,
   and an entry of the extraction cache is now checked as it is loaded: its key name, variable names and `.ftl`

@@ -195,6 +195,8 @@ impl<'a> ReferenceGraph<'a> {
         messages: &'a FastHashMap<String, FluentKey>,
         terms: &'a FastHashMap<String, FluentKey>,
     ) -> Self {
+        #[cfg(test)]
+        graphs_built::count();
         Self {
             messages,
             terms,
@@ -740,6 +742,25 @@ pub(crate) mod variable_pairs {
     /// The pairs counted so far, which start again from nothing.
     pub(crate) fn take() -> usize {
         PAIRS.take()
+    }
+}
+
+/// How many times [`ReferenceGraph::new`] ran on this thread.
+#[cfg(test)]
+pub(crate) mod graphs_built {
+    use std::cell::Cell;
+
+    thread_local! {
+        static GRAPHS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        GRAPHS.set(GRAPHS.get() + 1);
+    }
+
+    /// The graphs counted so far, which start again from nothing.
+    pub(crate) fn take() -> usize {
+        GRAPHS.take()
     }
 }
 

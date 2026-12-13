@@ -340,12 +340,82 @@ fn same_variables(stored_args: &[&str], code_args: Option<&SmallVec<[&str; 8]>>)
     })
 }
 
-/// How a stored message used by the code is compared with it.
-enum StoredVariables<'a> {
-    /// Text and `{ $name }` placeables only: its variables, read directly.
-    Simple(SmallVec<[&'a str; 8]>),
-    /// Anything else: the index of its value in the [`ReferenceGraph`].
-    Walked(usize),
+/// A stored message used by the code that is compared with its call through the
+/// [`ReferenceGraph`]: anything but text and `{ $name }` placeables.
+struct WalkedMessage<'c> {
+    /// Its place in `same_path`.
+    position: usize,
+    /// The index of its value in the graph.
+    index: usize,
+    /// The variables the call passes; `None` for a call with `**kwargs`.
+    call: Option<SmallVec<[&'c str; 8]>>,
+}
+
+/// What [`compare_simple_messages`] leaves to do. For a locale of text and `{ $name }`
+/// placeables without attributes, called with the variables its messages need, all of it is
+/// empty and no graph is built.
+struct GraphWork<'c, 's> {
+    /// Built for the first message that needs it.
+    graph: Option<ReferenceGraph<'s>>,
+    /// The messages compared through the graph, in the order of `same_path`.
+    walked: Vec<WalkedMessage<'c>>,
+    /// The values in the graph of the messages walked for their variables.
+    formatted: Vec<usize>,
+    /// The places in `same_path` of the messages compared directly whose variables are not
+    /// those of the call.
+    differing: Vec<usize>,
+    /// The keys in use whose message can reference another one: the walked ones and those
+    /// with attributes, in the order of `same_path`.
+    referencing: Vec<&'s str>,
+}
+
+/// Compares every stored message of text and `{ $name }` placeables with its call, as its
+/// variables are read and without keeping them, and reads the other messages into the graph.
+fn compare_simple_messages<'c, 's>(
+    same_path: &[(&'c String, &'c FluentKey, &'s FluentKey)],
+    stored_fluent_keys: &'s FastHashMap<String, FluentKey>,
+    stored_terms: &'s FastHashMap<String, FluentKey>,
+) -> GraphWork<'c, 's> {
+    let mut work = GraphWork {
+        graph: None,
+        walked: Vec::new(),
+        formatted: Vec::new(),
+        differing: Vec::new(),
+        referencing: Vec::new(),
+    };
+    for (position, &(_, fluent_key, stored_key)) in same_path.iter().enumerate() {
+        if let Some(stored_args) = simple_message_variables(stored_key) {
+            if !same_variables(&stored_args, code_args(fluent_key).as_ref()) {
+                work.differing.push(position);
+            }
+            // Its value references nothing, but its attributes may.
+            if has_attributes(stored_key) {
+                work.referencing.push(stored_key.key.as_str());
+            }
+            continue;
+        }
+        let graph = work
+            .graph
+            .get_or_insert_with(|| ReferenceGraph::new(stored_fluent_keys, stored_terms));
+        match graph.message_value(&stored_key.key) {
+            Some(index) => {
+                work.formatted.push(index);
+                work.walked.push(WalkedMessage {
+                    position,
+                    index,
+                    call: code_args(fluent_key),
+                });
+                work.referencing.push(stored_key.key.as_str());
+            }
+            // Not a message, which has no variables; the stored keys are all messages.
+            None => {
+                if !same_variables(&[], code_args(fluent_key).as_ref()) {
+                    work.differing.push(position);
+                }
+            }
+        }
+    }
+    work
 }
 
 /// What the stored messages of a locale need and reference.
@@ -368,8 +438,9 @@ struct StoredReferences<'c> {
 /// [`extract_kwargs_without`] gives for the first such key in `same_path`, then in
 /// `kept_unnamed`.
 ///
-/// Every pattern this needs is read once, into one [`ReferenceGraph`] for all the keys, and a
-/// message of text and variables only is not read into it at all.
+/// Every pattern this needs is read once, into one [`ReferenceGraph`] for all the keys. A
+/// message of text and variables only is not read into it at all: it is compared with its call
+/// on the spot, and when no message needs the graph, none is built.
 fn resolve_stored_references<'c, 's>(
     same_path: &[(&'c String, &'c FluentKey, &'s FluentKey)],
     kept_unnamed: &[(&'s String, Option<&KeyPattern>)],
@@ -377,7 +448,7 @@ fn resolve_stored_references<'c, 's>(
     stored_terms: &'s FastHashMap<String, FluentKey>,
     replaced: &mut FastHashSet<&'c str>,
 ) -> Result<StoredReferences<'c>> {
-    let mut graph = ReferenceGraph::new(stored_fluent_keys, stored_terms);
+    let new_graph = || ReferenceGraph::new(stored_fluent_keys, stored_terms);
     let unknown_reference = |stored_key: &FluentKey, removed: &FastHashSet<&str>| {
         let walked = extract_kwargs_without(
             stored_key,
@@ -400,125 +471,124 @@ fn resolve_stored_references<'c, 's>(
         })
     };
 
-    // The messages walked for their variables, whose references are kept.
-    let mut formatted: Vec<usize> = Vec::new();
-    let stored_variables: Vec<StoredVariables<'s>> = same_path
-        .iter()
-        .map(|(_, _, stored_key)| {
-            if let Some(stored_args) = simple_message_variables(stored_key) {
-                return StoredVariables::Simple(stored_args);
-            }
-            match graph.message_value(&stored_key.key) {
-                Some(index) => {
-                    formatted.push(index);
-                    StoredVariables::Walked(index)
-                }
-                // Not a message, which has no variables; the stored keys are all messages.
-                None => StoredVariables::Simple(SmallVec::new()),
-            }
-        })
-        .collect();
-    // A call with `**kwargs` can pass any variable, so such a key is never a mismatch, but what
-    // its message references is kept all the same. For the others, the variables of a walked
-    // message are wanted only up to one more than the call passes: past that, it differs.
-    let calls: Vec<Option<SmallVec<[&str; 8]>>> = same_path
-        .iter()
-        .map(|(_, fluent_key, _)| code_args(fluent_key))
-        .collect();
-    let wanted: Vec<(usize, usize)> = stored_variables
-        .iter()
-        .zip(&calls)
-        .filter_map(|(stored, call)| match (stored, call) {
-            (StoredVariables::Walked(index), Some(call)) => Some((*index, call.len())),
-            _ => None,
-        })
-        .collect();
-    let reaches_unknown = if formatted.is_empty() {
-        Vec::new()
-    } else {
-        graph.reaches_unknown(replaced)
-    };
-    let mut variables = graph.variables_within(&wanted).into_iter();
+    let GraphWork {
+        mut graph,
+        walked,
+        mut formatted,
+        differing,
+        referencing,
+    } = compare_simple_messages(same_path, stored_fluent_keys, stored_terms);
 
+    // A key whose stored message needs other variables than its call passes, unless the
+    // message opted out of the comparison with `# ftl-extract: ignore kwargs`.
     let mut kwargs_mismatches = Vec::new();
-    for (((key, fluent_key, stored_key), stored), call) in
-        same_path.iter().zip(&stored_variables).zip(&calls)
-    {
-        let matches = match (stored, call) {
-            (StoredVariables::Simple(stored_args), _) => same_variables(stored_args, call.as_ref()),
-            (StoredVariables::Walked(index), _) if reaches_unknown[*index] => {
-                return Err(unknown_reference(stored_key, replaced));
-            }
-            (StoredVariables::Walked(_), None) => true,
-            (StoredVariables::Walked(_), Some(_)) => match variables.next().flatten() {
-                Some(stored_args) => same_variables(&stored_args, call.as_ref()),
-                // More variables than the call passes.
-                None => false,
-            },
-        };
-
-        if !matches {
-            // The message opted out of the kwargs comparison with `# ftl-extract: ignore kwargs`.
-            if marker_ignores(stored_key, "kwargs") {
-                debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");
-                continue;
-            }
-            kwargs_mismatches.push((*key, *fluent_key));
+    let mut differs = |position: usize| {
+        let (key, fluent_key, stored_key) = same_path[position];
+        if marker_ignores(stored_key, "kwargs") {
+            debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores kwargs");
+        } else {
+            kwargs_mismatches.push((key, fluent_key));
         }
+    };
+    match &graph {
+        Some(graph) if !walked.is_empty() => {
+            // A call with `**kwargs` can pass any variable, so such a key is never a mismatch,
+            // but what its message references is kept all the same. For the others, the
+            // variables of a walked message are wanted only up to one more than the call
+            // passes: past that, it differs.
+            let wanted: Vec<(usize, usize)> = walked
+                .iter()
+                .filter_map(|message| Some((message.index, message.call.as_ref()?.len())))
+                .collect();
+            let reaches_unknown = graph.reaches_unknown(replaced);
+            let mut variables = graph.variables_within(&wanted).into_iter();
+
+            // The keys are taken in the order of `same_path`, whichever way they were compared.
+            let mut differing = differing.into_iter().peekable();
+            for message in &walked {
+                while let Some(position) =
+                    differing.next_if(|&position| position < message.position)
+                {
+                    differs(position);
+                }
+                if reaches_unknown[message.index] {
+                    return Err(unknown_reference(same_path[message.position].2, replaced));
+                }
+                let matches = match &message.call {
+                    None => true,
+                    Some(call) => match variables.next().flatten() {
+                        Some(stored_args) => same_variables(&stored_args, Some(call)),
+                        // More variables than the call passes.
+                        None => false,
+                    },
+                };
+                if !matches {
+                    differs(message.position);
+                }
+            }
+            differing.for_each(&mut differs);
+        }
+        _ => differing.into_iter().for_each(&mut differs),
     }
     replaced.extend(kwargs_mismatches.iter().map(|(key, _)| key.as_str()));
 
     // The keys kept without being named are walked like the keys in use.
-    let kept_values: Vec<Option<usize>> = kept_unnamed
-        .iter()
-        .map(|(key, _)| {
-            let stored_key = &stored_fluent_keys[key.as_str()];
-            if simple_message_variables(stored_key).is_some() {
-                return None;
+    if !kept_unnamed.is_empty() {
+        let kept_values: Vec<Option<usize>> = kept_unnamed
+            .iter()
+            .map(|(key, _)| {
+                let stored_key = &stored_fluent_keys[key.as_str()];
+                if simple_message_variables(stored_key).is_some() {
+                    return None;
+                }
+                let index = graph.get_or_insert_with(new_graph).message_value(key)?;
+                formatted.push(index);
+                Some(index)
+            })
+            .collect();
+        let reaches_unknown = match &graph {
+            Some(graph) if kept_values.iter().any(Option::is_some) => {
+                graph.reaches_unknown(replaced)
             }
-            let index = graph.message_value(key)?;
-            formatted.push(index);
-            Some(index)
-        })
-        .collect();
-    let reaches_unknown = if kept_values.iter().any(Option::is_some) {
-        graph.reaches_unknown(replaced)
-    } else {
-        Vec::new()
-    };
-    for ((key, pattern), value) in kept_unnamed.iter().zip(kept_values) {
-        match pattern {
-            Some(pattern) => debug!(
-                target: "extractor::ftl",
-                "key \"{key}\" is kept: matches f-string key `{}` at {}",
-                pattern.pattern,
-                pattern.code_location
-            ),
-            None => debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale"),
-        }
-        if value.is_some_and(|index| reaches_unknown[index]) {
-            return Err(unknown_reference(
-                &stored_fluent_keys[key.as_str()],
-                replaced,
-            ));
+            _ => Vec::new(),
+        };
+        for ((key, pattern), value) in kept_unnamed.iter().zip(kept_values) {
+            match pattern {
+                Some(pattern) => debug!(
+                    target: "extractor::ftl",
+                    "key \"{key}\" is kept: matches f-string key `{}` at {}",
+                    pattern.pattern,
+                    pattern.code_location
+                ),
+                None => {
+                    debug!(target: "extractor::ftl", "key \"{key}\" is kept: marker ignores stale");
+                }
+            }
+            if value.is_some_and(|index| reaches_unknown[index]) {
+                return Err(unknown_reference(
+                    &stored_fluent_keys[key.as_str()],
+                    replaced,
+                ));
+            }
         }
     }
 
     // What the keys in use reference from their attributes is in use too, as `ftl check` sees
-    // it. A message of text and variables without attributes references nothing.
-    let in_use = same_path
-        .iter()
-        .zip(&stored_variables)
-        .filter(|((_, _, stored_key), stored)| {
-            matches!(stored, StoredVariables::Walked(_)) || has_attributes(stored_key)
-        })
-        .map(|((_, _, stored_key), _)| stored_key.key.as_str())
-        .chain(kept_unnamed.iter().map(|(key, _)| key.as_str()));
-    let depend_keys = graph
-        .messages_in_use(&formatted, in_use, replaced)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    // it. A message of text and variables without attributes references nothing, so a locale
+    // of such messages has nothing to look for.
+    let depend_keys = if referencing.is_empty() && kept_unnamed.is_empty() {
+        FastHashSet::default()
+    } else {
+        let in_use = referencing
+            .into_iter()
+            .chain(kept_unnamed.iter().map(|(key, _)| key.as_str()));
+        graph
+            .get_or_insert_with(new_graph)
+            .messages_in_use(&formatted, in_use, replaced)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
 
     Ok(StoredReferences {
         kwargs_mismatches,
@@ -3440,7 +3510,9 @@ i18n.get("nested", _path="pages/main.ftl")
     }
 
     use crate::ftl::process::kwargs_extractor::one_by_one::extend_with_attribute_dependencies;
-    use crate::ftl::process::kwargs_extractor::{extract_kwargs, pattern_reads, variable_pairs};
+    use crate::ftl::process::kwargs_extractor::{
+        extract_kwargs, graphs_built, pattern_reads, variable_pairs,
+    };
 
     /// Whether the stored entry needs exactly the variables `code_args`, walking it with
     /// [`extract_kwargs_without`], which records what it references: how `extract` compared a
@@ -3691,6 +3763,43 @@ i18n.get("nested", _path="pages/main.ftl")
             source
         }
 
+        /// A larger locale, of ten to thirty messages, in which most values are text and
+        /// variables only and the others are as in [`Self::locale`]: the messages compared
+        /// directly stand between those compared through the graph.
+        fn mixed_locale(&mut self) -> String {
+            let messages = 10 + self.below(21);
+            let terms = self.below(4);
+            let mut source = String::new();
+            for index in 0..messages {
+                if self.below(6) == 0 {
+                    source.push_str("# ftl-extract: ignore kwargs\n");
+                }
+                source.push_str(&format!("m{index} ="));
+                let valueless = self.below(8) == 0;
+                if !valueless && self.below(5) < 3 {
+                    for _ in 0..1 + self.below(3) {
+                        match self.below(3) {
+                            0 => source.push_str(" text"),
+                            _ => source.push_str(&format!(" {{ $v{} }}", self.below(8))),
+                        }
+                    }
+                } else if !valueless {
+                    self.pattern(messages, terms, &mut source);
+                }
+                if valueless || self.below(4) == 0 {
+                    source.push_str("\n    .a =");
+                    self.pattern(messages, terms, &mut source);
+                }
+                source.push('\n');
+            }
+            for index in 0..terms {
+                source.push_str(&format!("-t{index} ="));
+                self.pattern(messages, terms, &mut source);
+                source.push('\n');
+            }
+            source
+        }
+
         /// The variables of a call: none, a few of those the locale uses, or `**kwargs`.
         fn call(&mut self) -> Option<Vec<String>> {
             if self.below(5) == 0 {
@@ -3747,8 +3856,13 @@ i18n.get("nested", _path="pages/main.ftl")
         let (mut errors, mut mismatches, mut kept_by_reference) = (0, 0, 0);
         let (mut walked_needing_more, mut walked_needing_fewer) = (0, 0);
         let (mut walked_needing_others, mut walked_matching) = (0, 0);
-        for _ in 0..6000 {
-            let source = random.locale();
+        let (mut mismatches_both_ways, mut errors_after_a_direct_mismatch) = (0, 0);
+        for round in 0..10_000 {
+            let source = if round < 6000 {
+                random.locale()
+            } else {
+                random.mixed_locale()
+            };
             let (messages, terms) = stored_locale(&source);
             let mut names: Vec<&String> = messages.keys().collect();
             names.sort_unstable();
@@ -3839,6 +3953,14 @@ i18n.get("nested", _path="pages/main.ftl")
                         "replaced in:\n{source}"
                     );
                     mismatches += usize::from(!one_by_one.kwargs_mismatches.is_empty());
+                    // Keys compared directly and keys compared through the graph, in one list.
+                    let direct = |(key, _): &(&String, &FluentKey)| {
+                        simple_message_variables(&messages[key.as_str()]).is_some()
+                    };
+                    mismatches_both_ways += usize::from(
+                        together.kwargs_mismatches.iter().any(direct)
+                            && !together.kwargs_mismatches.iter().all(direct),
+                    );
                     kept_by_reference += usize::from(one_by_one.depend_keys.iter().any(|key| {
                         messages.contains_key(key) && !replaced_one_by_one.contains(key.as_str())
                     }));
@@ -3876,6 +3998,13 @@ i18n.get("nested", _path="pages/main.ftl")
                         "error in:\n{source}"
                     );
                     errors += 1;
+                    // The error comes although a key compared directly differs from its call.
+                    errors_after_a_direct_mismatch +=
+                        usize::from(same_path.iter().any(|&(_, code_key, stored_key)| {
+                            simple_message_variables(stored_key).is_some_and(|stored_args| {
+                                !same_variables(&stored_args, code_args(code_key).as_ref())
+                            })
+                        }));
                 }
                 (one_by_one, together) => panic!(
                     "one by one: {:?}, together: {:?}, in:\n{source}",
@@ -3890,6 +4019,14 @@ i18n.get("nested", _path="pages/main.ftl")
         assert!(
             kept_by_reference > 300,
             "{kept_by_reference} locales keeping a reference"
+        );
+        assert!(
+            mismatches_both_ways > 300,
+            "{mismatches_both_ways} locales with mismatches found both ways"
+        );
+        assert!(
+            errors_after_a_direct_mismatch > 300,
+            "{errors_after_a_direct_mismatch} errors in a locale with a direct mismatch"
         );
         // The walked messages are compared with calls passing fewer variables than they need,
         // where the graph stops gathering them early, more, other and the same ones.
@@ -4099,6 +4236,95 @@ i18n.get("nested", _path="pages/main.ftl")
             };
             assert!(!reads.contains_key(&std::ptr::from_ref(b).addr()));
         }
+    }
+
+    /// A locale of text and variables without attributes needs no graph: none is built, and
+    /// nothing is kept for one. The first message that needs it brings it in.
+    #[test]
+    fn test_resolve_stored_references_builds_no_graph_for_simple_messages() {
+        let (messages, terms) = stored_locale(
+            "a = A { $x }\nb = B\nc = { $x } and { $y }\nd = D { $any }\n\
+             e = { a }\nf = F\n    .title = { b }\n",
+        );
+        let code_keys = [
+            code_key("a", Some(&["x"])),
+            code_key("b", Some(&[])),
+            code_key("c", Some(&["y", "x"])),
+            code_key("d", None),
+            code_key("b", Some(&["z"])),
+            code_key("e", Some(&["x"])),
+            code_key("f", Some(&[])),
+        ];
+        let uses = |indexes: &[usize]| -> Vec<(&String, &FluentKey, &FluentKey)> {
+            indexes
+                .iter()
+                .map(|&index| &code_keys[index])
+                .map(|code_key| (&code_key.key, code_key, &messages[code_key.key.as_str()]))
+                .collect()
+        };
+        let resolve = |same_path: &[(&String, &FluentKey, &FluentKey)]| {
+            graphs_built::take();
+            let resolved = resolve_stored_references(
+                same_path,
+                &[],
+                &messages,
+                &terms,
+                &mut FastHashSet::default(),
+            )
+            .unwrap();
+            let mismatches: Vec<String> = resolved
+                .kwargs_mismatches
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .collect();
+            let mut depend_keys: Vec<String> = resolved.depend_keys.into_iter().collect();
+            depend_keys.sort_unstable();
+            (mismatches, depend_keys, graphs_built::take())
+        };
+
+        // Every call passes what its message needs, or `**kwargs`.
+        let same_path = uses(&[0, 1, 2, 3]);
+        let work = compare_simple_messages(&same_path, &messages, &terms);
+        assert!(work.graph.is_none());
+        assert_eq!(work.walked.capacity(), 0);
+        assert_eq!(work.formatted.capacity(), 0);
+        assert_eq!(work.differing.capacity(), 0);
+        assert_eq!(work.referencing.capacity(), 0);
+        assert_eq!(graphs_built::take(), 0);
+        assert_eq!(resolve(&same_path), (vec![], vec![], 0));
+
+        // A call that differs is all that is kept, and still without a graph.
+        let same_path = uses(&[0, 4, 2]);
+        let work = compare_simple_messages(&same_path, &messages, &terms);
+        assert!(work.graph.is_none());
+        assert_eq!(work.differing, [1]);
+        assert!(work.walked.is_empty() && work.formatted.is_empty());
+        assert!(work.referencing.is_empty());
+        assert_eq!(resolve(&same_path), (vec!["b".to_string()], vec![], 0));
+
+        // `e` references a message: one graph, for it alone.
+        let same_path = uses(&[0, 4, 5, 2]);
+        let work = compare_simple_messages(&same_path, &messages, &terms);
+        assert!(work.graph.is_some());
+        assert_eq!(work.walked.len(), 1);
+        assert_eq!(work.walked[0].position, 2);
+        assert_eq!(work.formatted.len(), 1);
+        assert_eq!(work.differing, [1]);
+        assert_eq!(work.referencing, ["e"]);
+        assert_eq!(graphs_built::take(), 1);
+        assert_eq!(
+            resolve(&same_path),
+            (vec!["b".to_string()], vec!["a".to_string()], 1)
+        );
+
+        // The value of `f` is text, so it is compared directly, but its attribute references
+        // `b`: the graph is built only to find that.
+        let same_path = uses(&[0, 6]);
+        let work = compare_simple_messages(&same_path, &messages, &terms);
+        assert!(work.graph.is_none());
+        assert!(work.walked.is_empty() && work.differing.is_empty());
+        assert_eq!(work.referencing, ["f"]);
+        assert_eq!(resolve(&same_path), (vec![], vec!["b".to_string()], 1));
     }
 
     /// A chain of references as long as a large locale goes through `extract` without

@@ -41,11 +41,10 @@ pub(crate) const MAX_PYTHON_NESTING: usize = 1_000;
 pub(crate) fn too_deep(source: &str) -> Option<usize> {
     // Every level is opened by one of these bytes, so with no more of them than the ceiling
     // there is nothing to follow.
-    let mut openers = source
-        .bytes()
-        .filter(|byte| matches!(byte, b'(' | b'[' | b'{'));
-    openers.nth(MAX_PYTHON_NESTING)?;
+    memchr::memchr3_iter(b'(', b'[', b'{', source.as_bytes()).nth(MAX_PYTHON_NESTING)?;
 
+    #[cfg(test)]
+    scans::count();
     let mut scan = Scan::new(source);
     while let Some(offset) = scan.next_bracket() {
         if scan.nesting > MAX_PYTHON_NESTING {
@@ -53,6 +52,25 @@ pub(crate) fn too_deep(source: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// How many times [`too_deep`] went on to scan a source on this thread.
+#[cfg(test)]
+mod scans {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        SCANS.set(SCANS.get() + 1);
+    }
+
+    /// The scans counted so far, which start again from nothing.
+    pub(super) fn take() -> usize {
+        SCANS.take()
+    }
 }
 
 /// An f-string or t-string that is open, as `InterpolatedStringContext` of the lexer keeps it.
@@ -857,6 +875,68 @@ pub(crate) mod tests {
             assert_eq!(too_deep(&source), None);
             assert_eq!(deepest(&source), MAX_PYTHON_NESTING);
         }
+    }
+
+    /// Nesting cannot go past the number of opening brackets in the file, so a file with no
+    /// more of them than the ceiling is not scanned, and one more of them, at whatever depth,
+    /// has it scanned. Brackets in comments and strings count here: bytes are all it looks at.
+    #[test]
+    fn the_scan_runs_only_past_the_ceiling_of_opening_brackets() {
+        // Three opening brackets a line, one of each kind, and one a line for the rest; none
+        // nested deeper than three. The text is not ASCII.
+        let flat = |openers: usize| {
+            let mut source = String::from("# «дужки» тут не рахуються\nназва = 'привіт'\n");
+            for _ in 0..openers / 3 {
+                source.push_str("a(b[0], {})\n");
+            }
+            for _ in 0..openers % 3 {
+                source.push_str("f()\n");
+            }
+            source
+        };
+        let opening = |source: &str| {
+            source
+                .bytes()
+                .filter(|byte| matches!(byte, b'(' | b'[' | b'{'))
+                .count()
+        };
+        let depth = MAX_PYTHON_NESTING;
+
+        for (source, scanned) in [
+            (flat(0), false),
+            (flat(MAX_PYTHON_NESTING - 1), false),
+            (flat(MAX_PYTHON_NESTING), false),
+            (flat(MAX_PYTHON_NESTING + 1), true),
+            (flat(10 * MAX_PYTHON_NESTING), true),
+            // As deep as allowed: exactly the ceiling of them.
+            (
+                format!("x = {}1{}\n", "(".repeat(depth), ")".repeat(depth)),
+                false,
+            ),
+            (
+                format!("x = f\"{}1{}\"\n", "{x:".repeat(depth), "}".repeat(depth)),
+                false,
+            ),
+            // The ceiling of them in a comment and one more in code: scanned, and not deep.
+            (format!("# {}\nf()\n", "[".repeat(depth)), true),
+        ] {
+            scans::take();
+            assert_eq!(too_deep(&source), None);
+            assert_eq!(
+                scans::take(),
+                usize::from(scanned),
+                "{} opening brackets",
+                opening(&source)
+            );
+            assert_eq!(scanned, opening(&source) > MAX_PYTHON_NESTING);
+        }
+
+        // One level too deep takes one opening bracket more than the ceiling.
+        let source = format!("x = {}1{}\n", "[".repeat(depth + 1), "]".repeat(depth + 1));
+        scans::take();
+        assert!(too_deep(&source).is_some());
+        assert_eq!(scans::take(), 1);
+        assert_eq!(opening(&source), MAX_PYTHON_NESTING + 1);
     }
 
     /// Levels closed again do not add up: a long file of shallow code is not deep.

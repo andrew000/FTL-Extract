@@ -48,7 +48,7 @@ pub fn parse_ftl(
 ) -> Result<Resource<String>, (Resource<String>, Vec<FtlSyntaxError>)> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
 
-    if let Err(offset) = deepest_nesting(source, MAX_FTL_NESTING) {
+    if let Some(offset) = too_deep(source) {
         let (line, column) = line_column(source, offset);
         return Err((
             Resource { body: Vec::new() },
@@ -78,6 +78,37 @@ pub fn parse_ftl(
             (resource, errors)
         })
     })
+}
+
+/// The offset of the `{` or `(` that takes the nesting of `source` past [`MAX_FTL_NESTING`], if
+/// one does.
+fn too_deep(source: &str) -> Option<usize> {
+    // Every level is opened by one of these two bytes, so with no more of them than the limit
+    // there is nothing to follow.
+    memchr::memchr2_iter(b'{', b'(', source.as_bytes()).nth(MAX_FTL_NESTING)?;
+
+    #[cfg(test)]
+    scans::count();
+    deepest_nesting(source, MAX_FTL_NESTING).err()
+}
+
+/// How many times [`too_deep`] went on to follow the nesting of a source on this thread.
+#[cfg(test)]
+mod scans {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        SCANS.set(SCANS.get() + 1);
+    }
+
+    /// The scans counted so far, which start again from nothing.
+    pub(super) fn take() -> usize {
+        SCANS.take()
+    }
 }
 
 /// An open placeable.
@@ -243,6 +274,59 @@ mod tests {
         ] {
             let resource = parse_ftl(&source).unwrap_or_else(|(_, errors)| panic!("{errors:?}"));
             assert_eq!(resource.body.len(), 1);
+        }
+    }
+
+    /// Nesting cannot go past the number of `{` and `(` in the file, so a file with no more of
+    /// them than the limit is parsed without being followed first, and one more of them, at
+    /// whatever depth, has it followed.
+    #[test]
+    fn follows_the_nesting_only_past_the_limit_of_opening_characters() {
+        // One `{` each, or one `{` and one `(`; none inside another. The text is not ASCII.
+        let flat = |openers: usize| {
+            let mut source = String::from("# «дужки» тут не рахуються\nmsg = Привіт");
+            for _ in 0..openers / 2 {
+                source.push_str(" { NUMBER($x) }");
+            }
+            if openers % 2 == 1 {
+                source.push_str(" { $x }");
+            }
+            source.push('\n');
+            source
+        };
+        let opening = |source: &str| source.bytes().filter(|byte| b"{(".contains(byte)).count();
+
+        for (source, scans) in [
+            (flat(0), 0),
+            (flat(MAX_FTL_NESTING - 1), 0),
+            (flat(MAX_FTL_NESTING), 0),
+            (flat(MAX_FTL_NESTING + 1), 1),
+            (flat(10 * MAX_FTL_NESTING), 1),
+            // As deep as allowed: exactly the limit of them.
+            (nested_placeables(MAX_FTL_NESTING), 0),
+            (nested_calls(MAX_FTL_NESTING - 1), 0),
+        ] {
+            super::scans::take();
+            let resource = parse_ftl(&source).unwrap_or_else(|(_, errors)| panic!("{errors:?}"));
+            assert_eq!(resource.body.len(), 1);
+            assert_eq!(
+                super::scans::take(),
+                scans,
+                "{} opening characters",
+                opening(&source)
+            );
+            assert_eq!(scans == 1, opening(&source) > MAX_FTL_NESTING);
+        }
+
+        // One level too deep takes one opening character more than the limit.
+        for source in [
+            nested_placeables(MAX_FTL_NESTING + 1),
+            nested_calls(MAX_FTL_NESTING),
+        ] {
+            super::scans::take();
+            assert!(parse_ftl(&source).is_err());
+            assert_eq!(super::scans::take(), 1);
+            assert_eq!(opening(&source), MAX_FTL_NESTING + 1);
         }
     }
 

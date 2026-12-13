@@ -106,6 +106,15 @@ jobs:
           files: lcov.info
           fail_ci_if_error: true
 
+      # The suite on Windows, natively on the runner with the Rust installed above: paths,
+      # junctions, the hidden attribute and names that differ only in case behave differently
+      # there, and some tests are compiled for Windows alone. The release workflow does not run
+      # the tests.
+      - name: Test (Windows)
+        if: runner.os == 'Windows' && matrix.arch == 'AMD64'
+        shell: bash
+        run: cargo test --workspace
+
       - name: Build and fix wheels (Windows)
         if: runner.os == 'Windows' && matrix.arch == 'AMD64'
         shell: bash

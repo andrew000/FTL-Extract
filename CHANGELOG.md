@@ -97,6 +97,8 @@
   Local builds keep the Rust you have; it only has to meet `rust-version` in `Cargo.toml`.
 - CI runs `cargo test --workspace` on Linux aarch64 and on musl (x86_64 and aarch64) too, inside the container that
   builds the wheel for that platform. Before, those jobs only built the wheel and ran `ftl --version`.
+- CI runs `cargo test --workspace` on Windows as well, on the runner before the wheel is built. The suite had only
+  been run on Windows by hand.
 
 ## 0.13.1 — 2026-12-11
 

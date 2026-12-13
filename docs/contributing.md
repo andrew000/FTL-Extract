@@ -48,9 +48,9 @@ change that line; it must not be lower than `rust-version`. The file is not a `r
 ## Where CI runs the tests
 
 `ci.yml` runs `cargo test --workspace` on every push and pull request on Linux x86_64 (with coverage), Linux
-aarch64, and musl on x86_64 and aarch64; the last three run inside the manylinux or musllinux container that builds
-the wheel. Windows gets only a wheel build and `ftl --version`. macOS tests run when someone starts `macos-test.yml`
-by hand (`gh workflow run macos-test.yml --ref <branch>`).
+aarch64, musl on x86_64 and aarch64, and Windows x86_64. The aarch64 and musl ones run inside the manylinux or
+musllinux container that builds the wheel; the Windows one runs on the runner, before the wheel is built. macOS
+tests run when someone starts `macos-test.yml` by hand (`gh workflow run macos-test.yml --ref <branch>`).
 
 ## Pull requests
 

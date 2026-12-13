@@ -85,9 +85,14 @@
   to check that the rewritten code still gives the expected keys; before, it was parsed three times. As before, a
   rename that fails any check writes nothing. On a project of 2 000 Python files and five locales a rename took
   0.30 seconds and now takes 0.27.
-- Measured with the `extract_bench` benchmarks on Windows, `ftl extract` is about 4% faster than 0.13.1 on 2 000 keys
-  in ten locales (8.4 ms to 8.1 ms) and within the noise of 0.13.1 on the project benchmarks. It is still slower than
-  0.13.0, by about 13% on that benchmark (7.1 ms).
+- Measured with the `extract_bench` benchmarks on Windows, as the median of three alternating rounds, `ftl extract`
+  is still slower than 0.13.0, by 5% to 8%:
+
+  | Benchmark                        | 0.13.0  | This release | Difference |
+  |----------------------------------|---------|--------------|------------|
+  | `2000keys_10langs`               | 7.05 ms | 7.40 ms      | +4.6%      |
+  | `project_100files_5langs`        | 9.40 ms | 10.11 ms     | +7.5%      |
+  | `project_100files_5langs_cached` | 2.44 ms | 2.60 ms      | +6.1%      |
 
 ### Internal
 

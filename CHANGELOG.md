@@ -1,6 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 — 2026-12-13
+
+### Behavior changes
+
+What worked in 0.13.1 and is refused, written or reported differently in this release. If the CI of a project fails
+after the update, the cause is most likely one of these. Each is described in full in the sections below.
+
+- A Python file with brackets, the braces of f-string replacement fields among them, nested deeper than 1000 levels
+  is not parsed; exactly 1000 levels still parse. It is a `parse-error`: `ftl extract` and `ftl rename` stop and
+  write nothing, `ftl check` reports it as an `extraction` error, and `ftl extract --allow-parse-errors` skips the
+  file with a warning.
+- A `_path=` that leads into a directory `ftl` does not read is refused at another moment and with another message:
+    - An ignored directory: `ftl extract` refuses the new file on the first run, with `refusing to create a file
+      `ftl` would not read` and the rule that excludes it. 0.13.1 created the file on the first run and refused it
+      on every run after. The same goes for a directory with the hidden attribute on Windows, with the message of
+      a hidden directory.
+    - A directory whose name starts with `.`: no longer the `invalid-path` error found in the code, which stopped
+      the run for every locale. Each locale is judged on its own disk before anything is written for it, with
+      `refusing to create a file in a hidden directory, where `ftl` reads no files`, and `ftl check` reports the key
+      as `missing` instead of as an `extraction` error. A hidden directory that the locale's ignore files ask for,
+      with a rule such as `!.shown/`, is now written into.
+    - `ftl rename --to` follows the same rules, for every locale it reads.
+- The `key-message-conflict` and `key-path-conflict` lines are the same on every run: one line for each form that
+  conflicts with the kept call. Their number and order differ from 0.13.1, where both changed from run to run. The
+  call kept for such a key is always the first one without `**kwargs` by file path and position, so the variables
+  and the `.ftl` file `ftl check` takes from it no longer change between runs either.
+- Log messages print the characters that set the direction of text as `\u{…}`.
+- `ftl stub` gives a number to the second and further classes whose names are the same in PascalCase (`__Foo_2`),
+  so the stub generated for such keys differs.
+- An entry of the extraction cache that the matcher would not accept in code is dropped with a warning, and its
+  file is read again from the source.
 
 ### Security
 
